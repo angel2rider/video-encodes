@@ -1,0 +1,53 @@
+name: bt-diag
+
+# Why did the BT test connect to zero peers? Three candidate causes:
+#   a) outbound UDP (DHT) blocked
+#   b) HTTP(S) tracker announce blocked
+#   c) peers simply can't reach us (inbound closed) - normal, doesn't matter
+on:
+  workflow_dispatch: {}
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Tools
+        run: sudo apt-get -qq update >/dev/null && sudo apt-get -qq install -y aria2 >/dev/null
+      - name: UDP reachability (DHT + UDP trackers)
+        run: |
+          python3 - <<'PY'
+          import socket, struct, time
+          targets = [("router.bittorrent.com", 6881), ("dht.transmissionbt.com", 6881),
+                     ("tracker.opentrackr.org", 1337), ("open.demonii.com", 1337),
+                     ("1.1.1.1", 53)]
+          for host, port in targets:
+              s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+              s.settimeout(4)
+              try:
+                  # DHT ping-ish payload / DNS query is enough to see if UDP leaves at all
+                  payload = b"d1:ad2:id20:" + b"a" * 20 + b"e1:q4:ping1:t2:aa1:y1:qe"
+                  s.sendto(payload, (host, port))
+                  data, _ = s.recvfrom(2048)
+                  print(f"UDP {host}:{port:<5} <- {len(data)}B REPLY")
+              except Exception as e:
+                  print(f"UDP {host}:{port:<5} -- {type(e).__name__}")
+              finally:
+                  s.close()
+          PY
+      - name: TCP reachability to trackers
+        run: |
+          for hp in tracker.opentrackr.org:80 tracker.opentrackr.org:443 tracker.openbittorrent.com:80 bt1.archive.org:6969; do
+            h=${hp%:*}; p=${hp#*:}
+            timeout 6 bash -c ">/dev/tcp/$h/$p" 2>/dev/null && echo "TCP $hp OK" || echo "TCP $hp BLOCKED"
+          done
+      - name: aria2 with verbose tracker logging
+        run: |
+          TOR=$(curl -s --max-time 15 https://releases.ubuntu.com/26.04/ubuntu-26.04.1-desktop-amd64.iso.torrent -o /tmp/u.torrent && echo /tmp/u.torrent)
+          mkdir -p /tmp/dl2
+          timeout 100 aria2c --dir=/tmp/dl2 --seed-time=0 --follow-torrent=true \
+            --bt-max-peers=100 --enable-dht=true --dht-listen-port=6881 \
+            --enable-peer-exchange=true --bt-tracker-connect-timeout=8 \
+            --bt-tracker-timeout=8 --console-log-level=debug --summary-interval=20 \
+            --bt-stop-timeout=60 "$TOR" 2>&1 | grep -iE "announce|tracker|dht|peer|CN:|ERROR" | head -30 || true
+          echo "--- bytes on disk ---"; du -sb /tmp/dl2
