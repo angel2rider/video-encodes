@@ -176,10 +176,15 @@ def _run(a, url, meta):
 
     ok = (is_mkv or is_mp4) and res["bytes"] > 1_000_000
     if not limit:
-        expected = int(meta["size"])
-        ok = ok and abs(res["bytes"] - expected) <= 2**20
-        print(f"size : {res['bytes']} vs expected {expected} -> "
-              f"{'match' if abs(res['bytes'] - expected) <= 2**20 else 'MISMATCH'}")
+        expected = int(meta.get("size") or 0)
+        if expected:
+            ok = ok and abs(res["bytes"] - expected) <= 2**20
+            print(f"size : {res['bytes']} vs expected {expected} -> "
+                  f"{'match' if abs(res['bytes'] - expected) <= 2**20 else 'MISMATCH'}")
+        else:
+            # direct-url mode: no authority for the size, so completeness is judged
+            # by the transfer itself plus the container/video evidence below
+            print(f"size : {res['bytes']} (no expected size; completeness from probe)")
     if probe.get("video") and probe.get("duration_s", 0) > 60:
         print(f"video: {probe['video'].get('codec_name')} "
               f"{probe['video'].get('width')}x{probe['video'].get('height')} "
