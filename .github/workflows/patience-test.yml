@@ -1,0 +1,55 @@
+name: patience-test
+
+# The file host answers 429 (Retry-After: 10) to runner IPs even with a valid
+# cookie. Question: is that a short burst window that opens if we wait, or a
+# long-lived block on the IP range?
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        default: "20"
+
+jobs:
+  wait:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: python3 -m pip install --quiet curl_cffi
+      - name: Poll the file host until it stops throttling
+        env:
+          MINUTES: ${{ inputs.minutes }}
+        run: |
+          docker run -d --name flaresolverr -p 8191:8191 -e LOG_LEVEL=warning ghcr.io/flaresolverr/flaresolverr:latest
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:8191/health >/dev/null 2>&1 && break; sleep 2; done
+          python3 - <<'PY'
+          import json, os, time, urllib.request
+          from curl_cffi import requests as http
+
+          PAGE = "https://a.111477.xyz/movies/Thunderbolts-%20%282025%29/"
+          PROXY = ("https://p.111477.xyz/bulk?u=https://a.111477.xyz/movies/"
+                   "Thunderbolts-+%282025%29/Thunderbolts.2025.1080p.BluRay.AV1.DDP.5.1-dAV1nci.mkv")
+          deadline = time.time() + float(os.environ.get("MINUTES", "20")) * 60
+          n = 0
+          while time.time() < deadline:
+              n += 1
+              req = urllib.request.Request("http://127.0.0.1:8191/v1",
+                  data=json.dumps({"cmd": "request.get", "url": PAGE, "maxTimeout": 120000}).encode(),
+                  headers={"Content-Type": "application/json"}, method="POST")
+              sol = json.loads(urllib.request.urlopen(req, timeout=180).read())["solution"]
+              h = {"User-Agent": sol["userAgent"],
+                   "Cookie": "; ".join(f"{c['name']}={c['value']}" for c in sol["cookies"]),
+                   "Accept": "*/*"}
+              r = http.get(PROXY, headers={**h, "Range": "bytes=0-1048575"},
+                           impersonate="chrome", timeout=90)
+              magic = r.content[:4] == b"\x1aE\xdf\xa3"
+              print(f"[{n}] t+{int((time.time()-(deadline-float(os.environ.get('MINUTES','20'))*60))/60)}m "
+                    f"status={r.status_code} retry-after={r.headers.get('retry-after')} "
+                    f"bytes={len(r.content)} magic={magic}", flush=True)
+              if r.status_code in (200, 206) and magic:
+                  print("OPEN: file host serves bytes to this runner")
+                  break
+              time.sleep(120)
+          PY
