@@ -1,0 +1,55 @@
+name: hub-gdflix
+
+# GDFlix delivers through video-downloads.googleusercontent.com, and those URLs are
+# bound to the IP + session that minted them (a URL minted on a laptop answers 400
+# from a runner). So the mint must happen ON the runner, in the same job as the fetch.
+# Fids are ~15 chars, which also keeps the workflow input small.
+on:
+  workflow_dispatch:
+    inputs:
+      fids:
+        description: "whitespace separated gdflix file ids"
+        required: true
+      probe_mb:
+        description: "MiB to fetch (0 = whole file)"
+        required: false
+        default: "64"
+
+jobs:
+  gd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        idx: [0,1,2,3,4,5]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg && pip install -q curl_cffi
+      - name: mint and fetch
+        run: |
+          FID=$(echo "${{ github.event.inputs.fids }}" | tr ' ' '\n' | sed -n "$(( ${{ matrix.idx }} + 1 ))p")
+          if [ -z "$FID" ]; then echo "slot ${{ matrix.idx }}: empty"; exit 0; fi
+          echo "minting $FID"
+          URL=$(python scripts/gdflix.py --json "$FID" | python -c "import json,sys;print(json.load(sys.stdin)['direct_url'])" 2>/dev/null)
+          if [ -z "$URL" ]; then echo "mint failed for $FID"; exit 0; fi
+          echo "minted ${URL:0:60}..."
+          python scripts/fetch_direct.py --url "$URL" --label "fid-$FID" \
+            --probe-mb "${{ github.event.inputs.probe_mb }}" --out film.mkv \
+            --out-report "report-${{ matrix.idx }}.json" 2>&1 | tee fetch.log || true
+      - name: delete payload
+        if: always()
+        run: rm -f film.mkv && df -h / | tail -1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gd-${{ matrix.idx }}
+          path: |
+            report-*.json
+            fetch.log
+          retention-days: 2
+          if-no-files-found: warn
