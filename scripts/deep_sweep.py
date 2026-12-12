@@ -132,7 +132,48 @@ def flare_solution(url, timeout=90):
     return val
 
 
+class _FSResponse:
+    """Minimal stand-in for a requests response, filled from a solved page."""
+
+    def __init__(self, text, status, url, headers=None):
+        self.text = text
+        self.content = (text or "").encode("utf-8", "ignore")
+        self.status_code = status or 0
+        self.url = url or ""
+        self.headers = headers or {}
+
+
+def flare_get(url, timeout=90):
+    """Fetch a page *through* the solver instead of borrowing its cookie.
+
+    Cloudflare binds cf_clearance to the TLS/HTTP2 fingerprint that earned it, so a
+    curl_cffi request holding a valid cookie from FlareSolverr's Chrome still gets
+    403 -- measured from the same runner, same IP. Only the solver's own browser can
+    reuse its clearance, so challenged sites must be fetched by it end to end.
+    """
+    if not FLARE:
+        return None
+    import urllib.request as ur
+    payload = json.dumps({"cmd": "request.get", "url": url,
+                          "maxTimeout": int(timeout * 1000)}).encode()
+    req = ur.Request(FLARE + "/v1", data=payload,
+                     headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        d = json.loads(ur.urlopen(req, timeout=timeout + 90).read())
+    except Exception:
+        return None
+    sol = d.get("solution") or {}
+    if not sol:
+        return None
+    return _FSResponse(sol.get("response") or "", sol.get("status"),
+                       sol.get("url") or url, sol.get("headers") or {})
+
+
 def http_get(url, timeout=25, referer=None, cookie=None):
+    if FLARE and os.environ.get("FLARE_ALL", "1") != "0":
+        r = flare_get(url, timeout=max(timeout, 60))
+        if r is not None:
+            return r
     ua = UA
     if FLARE and not cookie:
         f = flare_solution(url)
@@ -179,6 +220,17 @@ class Run:
         if any(m in low for m in CHALLENGE) or (r.status_code in (403, 503) and r.headers.get("cf-ray")):
             self.rung("l0_http", "challenge", f"HTTP {r.status_code}, Cloudflare interstitial",
                       cf_ray=r.headers.get("cf-ray"), server=r.headers.get("server"))
+            if FLARE:
+                self.rung("l0_http", "challenge-solved-attempt", "retrying through solver")
+                r2 = flare_get(self.site["url"], timeout=90)
+                if r2 is not None and r2.status_code == 200 and not any(
+                        m in (r2.text or "").lower()[:4000] for m in CHALLENGE):
+                    self.html = r2.text
+                    self.base = r2.url or self.site["url"]
+                    self.rec["resolved"] = self.base
+                    self.rec["http_status"] = 200
+                    self.rung("l0_http", "ok-via-solver", f"{len(r2.content)}B cleared by solver")
+                    return None
             self.rec["verdict"] = "cf_challenge"
             return self.block("cloudflare_interstitial")
         if r.status_code >= 400:
@@ -306,6 +358,108 @@ class Run:
         return None
 
     # ---------------------------------------------------------------- l4/l5
+    def _browser_search(self, pg, query):
+        """Type the film into the site's own search box and open the best hit.
+
+        Half of these sites answer /?s= with nothing because their search is a POST
+        or a JS widget; a human gets results anyway. This is that human, minus the
+        guessing: fill the first text input, submit, score the results by tokens.
+        """
+        rec = self.rec
+        try:
+            pg.goto(self.base, wait_until="domcontentloaded", timeout=35000)
+            pg.wait_for_timeout(1800)
+        except Exception as e:
+            rec["hops"].append({"search_home_fail": type(e).__name__})
+            return False
+        box = None
+        for sel in ("input[type='search']", "input[name='s']", "input[name='q']",
+                    "input[type='text']", "input[placeholder*='earch']"):
+            try:
+                loc = pg.locator(sel).first
+                if loc.count() and loc.is_visible(timeout=800):
+                    box = loc
+                    break
+            except Exception:
+                continue
+        if box is None:
+            # many themes hide the field behind an icon/modal: open it, then look again
+            for sel in ("[class*='search'] button", "[class*='search'] a", "a[href*='search']",
+                        "[aria-label*='earch']", ".search-toggle", "#search-toggle",
+                        "svg[class*='search']", "[data-toggle='search']"):
+                try:
+                    loc = pg.locator(sel).first
+                    if loc.count():
+                        loc.click(timeout=2500, no_wait_after=True)
+                        pg.wait_for_timeout(1200)
+                        cand = pg.locator("input[type='text'], input[type='search'], input[name='s']").first
+                        if cand.count() and cand.is_visible(timeout=800):
+                            box = cand
+                            break
+                except Exception:
+                    continue
+        if box is None:
+            # last resort: let the browser render the search URL itself
+            try:
+                pg.goto(self.base.rstrip("/") + "/?s=" + quote_plus(query),
+                        wait_until="domcontentloaded", timeout=30000)
+                pg.wait_for_timeout(2500)
+                links = pg.eval_on_selector_all(
+                    "a", "els=>els.map(e=>({t:(e.innerText||'').trim(),h:e.href}))")
+                words = [w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) > 2]
+                best, best_sc = None, 0
+                for a in links:
+                    h, txt = a["h"] or "", (a["t"] or "").lower()
+                    if not h.startswith("http") or len(txt) < 4:
+                        continue
+                    if FILE_RE.search(h) or any(x in h.lower() for x in HUB_HOSTS + FREE_HOSTS):
+                        continue
+                    sc = sum(2 for w in words if w in h.lower()) + sum(3 for w in words if w in txt)
+                    if sc > best_sc:
+                        best, best_sc = h, sc
+                if best and best_sc >= 4:
+                    rec["search_url"] = pg.url
+                    rec["movie_page"] = best
+                    self.rung("l4_browser", "search-ok",
+                              f"rendered ?s= in the browser, picked {best[:80]}")
+                    return True
+            except Exception:
+                pass
+            rec["hops"].append({"search": "no_visible_input"})
+            return False
+        try:
+            box.fill(query, timeout=5000)
+            box.press("Enter")
+            pg.wait_for_timeout(4000)
+        except Exception as e:
+            rec["hops"].append({"search_fill_fail": type(e).__name__})
+            return False
+        words = [w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) > 2]
+        try:
+            links = pg.eval_on_selector_all(
+                "a", "els=>els.map(e=>({t:(e.innerText||'').trim(),h:e.href}))")
+        except Exception:
+            links = []
+        rec["hops"].append({"searched": pg.url[:120], "results": len(links)})
+        best, best_sc = None, 0
+        for a in links:
+            h, txt = a["h"] or "", (a["t"] or "").lower()
+            if not h.startswith("http") or len(txt) < 4:
+                continue
+            sc = sum(2 for w in words if w in h.lower()) + sum(3 for w in words if w in txt)
+            if FILE_RE.search(h) or any(x in h.lower() for x in HUB_HOSTS + FREE_HOSTS):
+                continue
+            if sc > best_sc:
+                best, best_sc = h, sc
+        if best and best_sc >= 4:
+            rec["search_url"] = pg.url
+            rec["movie_page"] = best
+            rec["hops"].append({"picked": best[:120], "score": best_sc})
+            self.rung("l4_browser", "search-ok", f"typed query, picked {best[:80]} (score {best_sc})")
+            return True
+        rec["hops"].append({"search": "no_result_above_threshold", "best_score": best_sc})
+        return False
+
     def l4_browser(self, query):
         """Bounded crawl through the site's own click path.
 
@@ -381,6 +535,9 @@ class Run:
                 ctx.on("page", watch)
                 pg = ctx.new_page(); watch(pg)
 
+                if not rec.get("movie_page"):
+                    self._browser_search(pg, query)
+                    start_url = rec.get("movie_page") or self.base
                 queue = [(start_url, 0)]
                 visited = set()
                 while queue and time.time() < deadline and not (rec["files"] or rec["hosts"]):
@@ -685,13 +842,16 @@ def main():
             if not run.l0_http():
                 movie = run.l1_search(a.query)
                 if isinstance(movie, str) and movie:
-                    if not run.l2_movie(movie, a.query):
-                        run.l3_anchors()
-                        if time.time() - t0 < a.budget:
-                            run.l4_browser(a.query)
-                        if run.rec["hubs"] and time.time() - t0 < a.budget + 60:
-                            run.l5_hub()
-                        run.l6_verify()
+                    run.l2_movie(movie, a.query)
+                if run.rec.get("movie_page") and getattr(run, "movie_html", None):
+                    run.l3_anchors()
+                # a browser now goes out even when the static search found nothing:
+                # POST/JS search boxes are the single largest blocker category
+                if time.time() - t0 < a.budget + 30:
+                    run.l4_browser(a.query)
+                if run.rec["hubs"] and time.time() - t0 < a.budget + 90:
+                    run.l5_hub()
+                run.l6_verify()
         except Exception as e:
             run.rec["blocker"] = f"harness_error: {type(e).__name__}: {str(e)[:120]}"
         rec = run.finish()

@@ -15,12 +15,12 @@ on:
         default: "Thunderbolts 2025"
       budget:
         description: seconds of per-site work
-        default: "150"
+        default: "260"
 
 jobs:
   sweep:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 14
     strategy:
       fail-fast: false
       max-parallel: 10
@@ -98,13 +98,13 @@ jobs:
           docker logs flaresolverr 2>&1 | tail -20
 
       - name: Climb the ladder
-        timeout-minutes: 8
+        timeout-minutes: 9
         run: |
           set -o pipefail
           timeout 300 python scripts/deep_sweep.py \
             --domain "${{ matrix.site.d }}" \
             --query "${{ inputs.query || 'Thunderbolts 2025' }}" \
-            --budget "${{ inputs.budget || '150' }}" \
+            --budget "${{ matrix.site.cf && '260' || '190' }}" \
             -o out.json 2>&1 | tail -40
           test -f out.json
 
