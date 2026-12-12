@@ -343,12 +343,14 @@ def cookie_header(state):
     return "; ".join(f"{c['name']}={c['value']}" for c in state["cookies"])
 
 
-def ensure_clearance(force=False, headed=False, verbose=True):
+def ensure_clearance(force=False, headed=False, verbose=True, url=None):
     if os.environ.get("CF_A111477_FORCE"):
         force = True
     solver = (os.environ.get("CF_SOLVER") or "chrome").lower()
     if solver == "flaresolverr":
-        return get_clearance_flaresolverr()
+        if not force and load_cache():
+            return load_cache()
+        return get_clearance_flaresolverr(url or PROBE)
     if not force:
         state = load_cache()
         if state:
@@ -388,6 +390,13 @@ def get_clearance_flaresolverr(url=PROBE, endpoint=None, max_timeout_ms=120000):
     )
     with urllib.request.urlopen(req, timeout=max_timeout_ms / 1000 + 30) as r:
         res = json.loads(r.read() or b"{}")
+    try:  # egress IP matters: cf_clearance is bound to it
+        import subprocess as _sp
+        ip = _sp.run(["bash", "-c", "curl -s --max-time 8 https://ifconfig.me || true"],
+                     capture_output=True, text=True).stdout.strip()
+        print(f"  solve egress IP: {ip or '?'}  (target: {url[:60]})", file=sys.stderr)
+    except Exception:
+        pass
     sol = res.get("solution") or {}
     cookies = [
         {"name": c["name"], "value": c["value"], "domain": c.get("domain", ".111477.xyz"), "path": c.get("path", "/")}

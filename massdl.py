@@ -140,14 +140,14 @@ class Keeper:
         log(f"  [throttle] sleeping {min(retry_after, 120):.0f}s (429)")
 
     # -- refresh ---------------------------------------------------------- #
-    def refresh(self, stale_generation):
+    def refresh(self, stale_generation, url=None):
         """Called when a worker sees a challenge page. Only one worker re-solves."""
         with self.lock:
             if self.generation != stale_generation:
                 return  # somebody already fixed it
-            log("  [cf] clearance expired -> solving challenge again")
+            log(f"  [cf] clearance expired -> solving again{(' for ' + url[:70]) if url else ''}")
             try:
-                self.state = cfclear.ensure_clearance(force=True)
+                self.state = cfclear.ensure_clearance(force=True, url=url)
             except SystemExit:
                 raise
             self.generation += 1
@@ -308,8 +308,11 @@ def get_html(url, keeper, timeout=60, attempts=4):
                 wait = 10.0
             keeper.penalise(wait)
             continue
+        if r.status_code == 403:
+            body = (r.content or b"")[:200].decode("utf-8", "replace").replace("\n", " ")
+            log(f"  [cf] 403 on {url[:70]} | ua={(keeper.state or {}).get('user_agent','?')[:40]} | body={body[:90]!r}")
         if r.status_code == 403 and b"just a moment" in r.content[:4096].lower():
-            keeper.refresh(gen)
+            keeper.refresh(gen, url=url)
             continue
         if i + 1 < attempts:
             time.sleep(2 * (i + 1))

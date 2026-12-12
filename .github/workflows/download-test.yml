@@ -75,6 +75,9 @@ jobs:
             curl -sf http://127.0.0.1:8191/health >/dev/null 2>&1 && break; sleep 2
           done
 
+          echo "CF_SOLVER=flaresolverr" >> "$GITHUB_ENV"
+          echo "FLARESOLVERR_URL=http://127.0.0.1:8191" >> "$GITHUB_ENV"
+          echo "egress ip now: $(curl -s --max-time 8 https://ifconfig.me || echo '?')"
           if CF_SOLVER=flaresolverr python3 cfclear.py --force; then
             echo "solved with FlareSolverr"
           else
