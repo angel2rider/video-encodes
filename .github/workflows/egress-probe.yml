@@ -1,0 +1,29 @@
+name: egress-probe
+
+# Does a GitHub-hosted runner keep one IP for the whole job? cf_clearance is
+# IP-bound, so "rotating egress" vs "stable egress" decides whether an in-runner
+# solve can be reused for a download.
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Egress IP per fresh connection
+        run: |
+          for i in 1 2 3 4 5 6; do
+            ip=$(curl -s --max-time 10 https://api.ipify.org || echo fail)
+            echo "conn $i: $ip"
+            sleep 2
+          done
+          echo "--- same-host keepalive check ---"
+          curl -s --max-time 10 https://api.ipify.org; echo
+          curl -s --max-time 10 https://api.ipify.org; echo
+
+      - name: Two IP echo services at once
+        run: |
+          (curl -s --max-time 10 https://api.ipify.org; echo " <- ipify") &
+          (curl -s --max-time 10 https://ifconfig.me/ip; echo " <- ifconfig") &
+          wait
