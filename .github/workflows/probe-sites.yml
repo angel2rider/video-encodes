@@ -24,6 +24,10 @@ jobs:
           Q: ${{ inputs.query }}
           N: ${{ inputs.threads }}
         run: python3 scripts/probe_sites.py --sites dlsites.json --query "$Q" --threads "$N" -o probe.json
+      - name: Deep-probe the sites that answered
+        env:
+          Q: ${{ inputs.query }}
+        run: python3 scripts/deep_probe.py --in probe.json --query "$Q" -o deep.json || true
       - name: Markdown table
         run: |
           python3 - <<'PY' > table.md
@@ -36,11 +40,42 @@ jobs:
               print(f"| {r['domain']} | {r.get('verdict','?')} | {r.get('status')} | "
                     f"{r.get('search_hits','-')} | {r.get('search_file_links','-')} | {note} |")
           PY
+          {
+            echo; echo "### deep probe (what a result page actually yields)"
+            python3 - <<'PY'
+            import json, os
+            if os.path.exists("deep.json"):
+                rows = json.load(open("deep.json"))
+                print("| site | verdict | quality | sizes | direct | hub | host |")
+                print("|---|---|---|---|---|---|---|")
+                for r in rows:
+                    pages = r.get("pages") or [{}]
+                    n = lambda k: sum(len(p.get(k) or []) for p in pages)
+                    print(f"| {r['domain']} | {r['verdict']} | {','.join(r.get('qualities',[]))} | "
+                          f"{','.join(r.get('sizes',[]))} | {n('direct')} | {n('hub')} | {n('host')} |")
+            PY
+          } >> table.md
           cat table.md
+          {
+            echo; echo "### deep probe (what a result page actually yields)"
+            python3 - <<'PY'
+            import json, os
+            if os.path.exists("deep.json"):
+                rows = json.load(open("deep.json"))
+                print("| site | verdict | quality | sizes | direct | hub | host |")
+                print("|---|---|---|---|---|---|---|")
+                for r in rows:
+                    pages = r.get("pages") or [{}]
+                    n = lambda k: sum(len(p.get(k) or []) for p in pages)
+                    print(f"| {r['domain']} | {r['verdict']} | {','.join(r.get('qualities',[]))} | "
+                          f"{','.join(r.get('sizes',[]))} | {n('direct')} | {n('hub')} | {n('host')} |")
+            PY
+          } >> table.md
           cat table.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: site-probe
           path: |
             probe.json
+            deep.json
             table.md
