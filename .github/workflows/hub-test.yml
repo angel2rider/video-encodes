@@ -1,0 +1,72 @@
+name: hub-test
+
+# The 13 sites that answered "Just a moment" to a plain runner are exactly the ones
+# most likely to serve real links. FlareSolverr clears that challenge, so: clear it,
+# search, open the movie page, and see whether a hub host (hubcloud/gdflix/...) is
+# present in the *server-rendered* HTML.
+on:
+  workflow_dispatch: {}
+
+jobs:
+  hub:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: python3 -m pip install --quiet curl_cffi
+      - name: Clear the challenge, then look for hub links
+        run: |
+          docker run -d --name flaresolverr -p 8191:8191 -e LOG_LEVEL=warning ghcr.io/flaresolverr/flaresolverr:latest
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:8191/health >/dev/null 2>&1 && break; sleep 2; done
+          python3 - <<'PY'
+          import json, re, urllib.request
+          from curl_cffi import requests as http
+
+          SITES = ["https://mkvbase.site/", "https://psarips.is/", "https://hindmoviez.cafe/",
+                   "https://movieparadise.org/", "https://filmfans.org/", "https://best-moviez.ws/",
+                   "https://free-movies.to/", "https://dramaday.me/"]
+          Q = "Thunderbolts 2025"
+          HUB = re.compile(r"(hubcloud|gdflix|filepress|hubdrive|katdrive|akmfiles|gofile|"
+                           r"pixeldrain|buzzheavier|workupload|1fichier)", re.I)
+
+          def solve(url):
+              req = urllib.request.Request("http://127.0.0.1:8191/v1",
+                  data=json.dumps({"cmd": "request.get", "url": url, "maxTimeout": 120000}).encode(),
+                  headers={"Content-Type": "application/json"}, method="POST")
+              s = json.loads(urllib.request.urlopen(req, timeout=180).read())
+              sol = s.get("solution") or {}
+              return sol
+
+          for site in SITES:
+              sol = solve(site)
+              ck = "; ".join(f"{c['name']}={c['value']}" for c in sol.get("cookies") or [])
+              ua = sol.get("userAgent") or "Mozilla/5.0"
+              h = {"User-Agent": ua, "Cookie": ck, "Accept": "text/html,*/*"}
+              home = sol.get("response") or ""
+              # find the site's own search form by asking FS to run a search URL
+              sp = re.search(r'<form[^>]+action=["\']([^"\']*)["\'][^>]*>.*?name=["\'](s|q|search)["\']',
+                             home, re.S | re.I)
+              print(f"\n=== {site} home={sol.get('status')} bytes={len(home)}")
+              if not sp:
+                  print("   no static search form on the solved page")
+                  continue
+              action, field = sp.group(1), sp.group(2)
+              from urllib.parse import urljoin, quote_plus
+              s_url = f"{urljoin(site, action)}{'&' if '?' in action else '?'}{field}={quote_plus(Q)}"
+              sr = solve(s_url)
+              shtml = sr.get("response") or ""
+              print(f"   search {s_url[:70]} -> {sr.get('status')} bytes={len(shtml)}")
+              links = re.findall(r'href=["\']([^"\']+)["\'][^>]*>([^<]{0,80})', shtml)
+              picks = [(u, t.strip()) for u, t in links if "thunderbolt" in (u + t).lower()][:2]
+              print(f"   result candidates: {[p[0][:60] for p in picks]}")
+              if not picks:
+                  continue
+              page = solve(urljoin(site, picks[0][0]))
+              phtml = page.get("response") or ""
+              hubs = sorted({h_.lower() for h_ in HUB.findall(phtml)})
+              print(f"   movie page {page.get('status')} bytes={len(phtml)} hubs={hubs}")
+              direct = re.findall(r'https?://[^"\'\s<>]+\.(?:mkv|mp4)', phtml)[:3]
+              print(f"   direct file urls: {direct}")
+          PY
