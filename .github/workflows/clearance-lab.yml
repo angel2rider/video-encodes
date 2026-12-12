@@ -1,0 +1,74 @@
+name: clearance-lab
+
+# One run, four request styles, same freshly-solved cookie: find which
+# combination Cloudflare actually accepts from a runner.
+on:
+  workflow_dispatch:
+    inputs:
+      page:
+        default: https://a.111477.xyz/movies/Thunderbolts-%20%282025%29/
+        required: true
+
+jobs:
+  lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install --quiet curl_cffi
+
+      - name: Start FlareSolverr
+        run: |
+          docker run -d --name flaresolverr -p 8191:8191 -e LOG_LEVEL=warning \
+            ghcr.io/flaresolverr/flaresolverr:latest
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:8191/health >/dev/null 2>&1 && break; sleep 2; done
+
+      - name: Try every request style against the same cookie
+        env:
+          PAGE: ${{ inputs.page }}
+          FLARESOLVERR_URL: http://127.0.0.1:8191
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          from curl_cffi import requests as http
+
+          page = os.environ["PAGE"]
+          # 1) solve for exactly the URL we want
+          req = urllib.request.Request(
+              "http://127.0.0.1:8191/v1",
+              data=json.dumps({"cmd": "request.get", "url": page, "maxTimeout": 120000}).encode(),
+              headers={"Content-Type": "application/json"}, method="POST")
+          sol = json.loads(urllib.request.urlopen(req, timeout=180).read())["solution"]
+          cookies = "; ".join(f"{c['name']}={c['value']}" for c in sol["cookies"])
+          ua = sol["userAgent"]
+          print("solver status:", json.loads(json.dumps({"ua": ua}))["ua"])
+          print("cookies:", [c["name"] for c in sol["cookies"]])
+          print("fs fetched bytes:", len(sol.get("response") or ""))
+          print("fs page title:", (sol.get("response") or "")[sol.get("response","").find("<title>")+7:][:40])
+
+          def attempt(label, **kw):
+              headers = kw.pop("headers")
+              try:
+                  r = http.get(page, headers=headers, timeout=60, **kw)
+                  print(f"{label:38s} -> {r.status_code} {r.headers.get('content-type','')[:30]} {len(r.content)}B")
+                  return r.status_code
+              except Exception as e:
+                  print(f"{label:38s} -> {type(e).__name__}: {str(e)[:80]}")
+                  return None
+
+          base = {"User-Agent": ua, "Accept": "text/html,application/xhtml+xml", "Cookie": cookies}
+          attempt("cookie+fsUA, impersonate=chrome", headers=dict(base), impersonate="chrome")
+          attempt("cookie+fsUA, no impersonation", headers=dict(base))
+          attempt("cookie+fsUA, impersonate=chrome120", headers=dict(base), impersonate="chrome120")
+          attempt("cookie only, no UA", headers={"Cookie": cookies}, impersonate="chrome")
+          attempt("fsUA only, no cookie", headers={"User-Agent": ua}, impersonate="chrome")
+
+          # 2) does reusing the SAME session (keep-alive) hold up?
+          s = http.Session(impersonate="chrome", headers=base)
+          for i in range(3):
+              r = s.get(page, timeout=60)
+              print(f"session request {i+1}: {r.status_code} {len(r.content)}B")
+          PY
