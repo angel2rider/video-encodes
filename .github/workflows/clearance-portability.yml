@@ -1,0 +1,74 @@
+name: clearance-portability
+
+# Question this answers: can a cf_clearance minted on a home machine's IP be
+# reused from a GitHub runner (so runners only download and never run Chrome)?
+# Cloudflare usually binds cf_clearance to IP+UA, but that is config dependent,
+# so probe it instead of guessing.
+on:
+  workflow_dispatch:
+    inputs:
+      cookie:
+        description: cf_clearance cookie value (minted locally)
+        required: true
+      ua:
+        description: exact User-Agent that minted the cookie
+        required: true
+      url:
+        description: proxy URL to probe
+        required: true
+        default: https://p.111477.xyz/bulk?u=https://a.111477.xyz/movies/Thunderbolts-+%282025%29/Thunderbolts.2025.1080p.BluRay.AV1.DDP.5.1-dAV1nci.mkv
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: python3 -m pip install --quiet curl_cffi
+      - name: Probe from the runner's IP with the laptop's cookie
+        env:
+          CF: ${{ inputs.cookie }}
+          UA: ${{ inputs.ua }}
+          URL: ${{ inputs.url }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from curl_cffi import requests as http
+
+          url = os.environ["URL"]
+          cookie = "cf_clearance=" + os.environ["CF"]
+          ua = os.environ["UA"]
+          r = http.get(url, headers={"User-Agent": ua, "Cookie": cookie,
+                                     "Accept": "*/*", "Range": "bytes=0-2047"},
+                       impersonate="chrome", timeout=60)
+          body = r.content[:64]
+          print("runner IP  :", __import__("subprocess").run(
+              ["bash", "-c", "curl -s https://ifconfig.me || true"], capture_output=True, text=True).stdout.strip())
+          print("status     :", r.status_code)
+          print("content-type:", r.headers.get("content-type"))
+          print("content-range:", r.headers.get("content-range"))
+          print("body[0:32] :", body[:32])
+          ok = r.status_code in (200, 206) and not r.headers.get("content-type", "").startswith("text/html")
+          print("\nPORTABLE" if ok else "\nNOT PORTABLE (challenge or rejection)")
+          print("::notice title=cf_clearance portability::" + ("PORTABLE" if ok else "NOT PORTABLE"))
+          PY
+
+      - name: Control - same request without any cookie
+        if: always()
+        env:
+          UA: ${{ inputs.ua }}
+          URL: ${{ inputs.url }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from curl_cffi import requests as http
+          r = http.get(os.environ["URL"], headers={"User-Agent": os.environ["UA"], "Accept": "*/*",
+                                                   "Range": "bytes=0-1023"},
+                       impersonate="chrome", timeout=60)
+          print("no-cookie status:", r.status_code, r.headers.get("content-type"))
+          print("no-cookie body  :", r.content[:60])
+          PY
