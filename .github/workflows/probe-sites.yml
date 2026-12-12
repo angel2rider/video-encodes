@@ -1,0 +1,46 @@
+name: probe-sites
+
+# Each candidate site is probed on its own: alive? challenge? searchable?
+# Run from a runner because a runner's IP is where the pipeline will live.
+on:
+  workflow_dispatch:
+    inputs:
+      query:
+        default: "Thunderbolts 2025"
+      threads:
+        default: "10"
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: python3 -m pip install --quiet curl_cffi
+      - name: Probe every site independently
+        env:
+          Q: ${{ inputs.query }}
+          N: ${{ inputs.threads }}
+        run: python3 scripts/probe_sites.py --sites dlsites.json --query "$Q" --threads "$N" -o probe.json
+      - name: Markdown table
+        run: |
+          python3 - <<'PY' > table.md
+          import json
+          rows = json.load(open("probe.json"))
+          print("| site | verdict | http | search hits | file links | note |")
+          print("|---|---|---|---|---|---|")
+          for r in rows:
+              note = (r.get("error") or r.get("title") or "")[:48].replace("|", "/")
+              print(f"| {r['domain']} | {r.get('verdict','?')} | {r.get('status')} | "
+                    f"{r.get('search_hits','-')} | {r.get('search_file_links','-')} | {note} |")
+          PY
+          cat table.md
+          cat table.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: site-probe
+          path: |
+            probe.json
+            table.md
