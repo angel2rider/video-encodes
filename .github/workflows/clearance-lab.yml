@@ -66,7 +66,20 @@ jobs:
           attempt("cookie only, no UA", headers={"Cookie": cookies}, impersonate="chrome")
           attempt("fsUA only, no cookie", headers={"User-Agent": ua}, impersonate="chrome")
 
-          # 2) does reusing the SAME session (keep-alive) hold up?
+          # 2) massdl's exact header set, with and without the Referer
+          massdl_hdrs = {
+              "User-Agent": ua,
+              "Accept": "*/*",
+              "Accept-Language": "en-US,en;q=0.9",
+              "Referer": "https://a.111477.xyz/",
+              "Cookie": cookies,
+          }
+          attempt("massdl headers (with Referer)", headers=dict(massdl_hdrs), impersonate="chrome")
+          no_ref = {k: v for k, v in massdl_hdrs.items() if k != "Referer"}
+          attempt("massdl headers minus Referer", headers=dict(no_ref), impersonate="chrome")
+          attempt("massdl headers, cookie only", headers={"Cookie": cookies, "User-Agent": ua}, impersonate="chrome")
+
+          # 3) does reusing the SAME session (keep-alive) hold up?
           s = http.Session(impersonate="chrome", headers=base)
           for i in range(3):
               r = s.get(page, timeout=60)
