@@ -1,0 +1,54 @@
+name: hub-mass
+
+# Mass download proof: every matrix job takes one line out of a committed chunk
+# file, pulls the WHOLE file from the pre-signed R2 URL, verifies it with ffprobe,
+# reports throughput, then deletes the payload. Finite, reviewable, no torrents.
+on:
+  workflow_dispatch:
+    inputs:
+      chunk:
+        description: "path to the url list in the repo"
+        required: true
+        default: "chunks/batch1.txt"
+      slots:
+        description: "matrix size (max lines usable)"
+        required: true
+        default: "10"
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        idx: [0,1,2,3,4,5,6,7,8,9]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: deps
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          pip install -q curl_cffi
+      - name: fetch whole file
+        run: |
+          URL=$(sed -n "$(( ${{ matrix.idx }} + 1 ))p" "${{ github.event.inputs.chunk }}" | tr -d '\r')
+          if [ -z "$URL" ]; then echo "slot ${{ matrix.idx }}: empty, nothing to do"; exit 0; fi
+          python scripts/fetch_direct.py --url "$URL" --label "slot-${{ matrix.idx }}" \
+            --probe-mb 0 --out film.mkv --out-report "report-${{ matrix.idx }}.json" \
+            2>&1 | tee fetch.log || true
+      - name: delete payload
+        if: always()
+        run: rm -f film.mkv && df -h / | tail -1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mass-${{ matrix.idx }}
+          path: |
+            report-*.json
+            fetch.log
+          retention-days: 2
+          if-no-files-found: warn
