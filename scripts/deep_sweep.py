@@ -481,6 +481,69 @@ class Run:
                   f"{len(rec['hosts'])} free-host url(s) captured; visited {len(visited)} page(s)")
         return None
 
+    def l5_hub(self):
+        """Open the hub pages the site pointed at and press its Generate button.
+
+        hubcloud/gdlink hand a plain HTTPS file URL to whoever clicks Generate, so
+        this rung is what turns "two hub URLs" into "a downloadable .mkv".
+        """
+        hubs = [u for u in dict.fromkeys(self.rec["hubs"])][:3]
+        if not hubs:
+            self.rung("l5_hub", "skip", "no hub URL captured")
+            return None
+        from playwright.sync_api import sync_playwright
+        found = []
+        try:
+            with sync_playwright() as pw:
+                br = launch(pw)
+                ctx = br.new_context(user_agent=UA, viewport={"width": 1366, "height": 900},
+                                     extra_http_headers={"Accept-Language": "en-US,en;q=0.9"})
+                pg = ctx.new_page()
+
+                def on_req(r):
+                    u = r.url
+                    if any(h in u.lower() for h in HUB_HOSTS):
+                        self.rec["hubs"].append(u)
+                    if FILE_RE.search(u):
+                        self.rec["files"].append(u); found.append(u)
+                    if any(h in u.lower() for h in FREE_HOSTS):
+                        self.rec["hosts"].append(u); found.append(u)
+
+                pg.on("request", on_req)
+                for hub in hubs:
+                    try:
+                        pg.goto(hub, wait_until="domcontentloaded", timeout=30000)
+                        pg.wait_for_timeout(2500)
+                        for _round in range(3):
+                            hit = False
+                            for sel in ("button:has-text('Generate')", "text=Generate",
+                                        "#submit", "button:has-text('Download')",
+                                        "text=Download Now", "a:has-text('Download')"):
+                                try:
+                                    loc = pg.locator(sel).first
+                                    if loc.count():
+                                        loc.click(timeout=3000, no_wait_after=True); hit = True
+                                        break
+                                except Exception:
+                                    continue
+                            pg.wait_for_timeout(2500)
+                            for h in pg.eval_on_selector_all("a", "els=>els.map(e=>e.href)"):
+                                if h and (FILE_RE.search(h) or any(x in h.lower() for x in FREE_HOSTS)):
+                                    self.rec["files"].append(h); found.append(h)
+                            if found or not hit:
+                                break
+                    except Exception as e:
+                        self.rec["notes"].append(f"hub {hub[:40]}: {type(e).__name__}")
+                br.close()
+        except Exception as e:
+            self.rung("l5_hub", "fail", f"{type(e).__name__}: {str(e)[:80]}")
+            return None
+        self.rec["hubs"] = list(dict.fromkeys(self.rec["hubs"]))
+        self.rec["files"] = list(dict.fromkeys(self.rec["files"]))
+        self.rung("l5_hub", "ok" if found else "empty",
+                  f"{len(found)} link(s) from {len(hubs)} hub(s): {found[:2]}")
+        return None
+
     # ---------------------------------------------------------------- l6
     def l6_verify(self):
         pool = [u for u in self.rec["files"] + self.rec["hosts"] if u.startswith("http")]
@@ -489,12 +552,13 @@ class Run:
         if not pool:
             self.rung("l6_verify", "skip", "no candidate file URL to test")
             return None
-        for u in pool[:3]:
+        ref = self.rec.get("movie_page") or self.base
+        for u in pool[:5]:
             try:
-                r = http_get(u, timeout=40)
-                h = {"Range": "bytes=0-1048575"}
+                r = http_get(u, timeout=40, referer=ref)
                 rng = http.get(u, impersonate="chrome", timeout=60,
-                               headers={"User-Agent": UA, "Range": h["Range"]})
+                               headers={"User-Agent": UA, "Range": "bytes=0-1048575",
+                                        "Referer": ref, "Accept": "*/*"})
                 head = rng.content[:16]
                 magic = {"matroska": head.startswith(b"\x1aE\xdf\xa3"),
                          "mp4": b"ftyp" in head[:16], "avi": head.startswith(b"RIFF")}
@@ -625,6 +689,8 @@ def main():
                         run.l3_anchors()
                         if time.time() - t0 < a.budget:
                             run.l4_browser(a.query)
+                        if run.rec["hubs"] and time.time() - t0 < a.budget + 60:
+                            run.l5_hub()
                         run.l6_verify()
         except Exception as e:
             run.rec["blocker"] = f"harness_error: {type(e).__name__}: {str(e)[:120]}"

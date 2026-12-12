@@ -1,0 +1,79 @@
+name: deep-sweep-retry
+
+# The five sites that produced a hub/file URL in the 40-site sweep, re-climbed with
+# two new rungs: a real l5 (open hubcloud/gdlink, press Generate, keep the link it
+# hands over) and a referer-aware l6 (a 500/403 on a bare Range request means the
+# CDN wants the movie page as Referer, not that the file is missing).
+on:
+  workflow_dispatch: {}
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        site:
+          - {d: "multishows.top", cf: false}
+          - {d: "naijavault.com", cf: false}
+          - {d: "stagatv.com", cf: false}
+          - {d: "filmgo.live", cf: false}
+          - {d: "showbox.media", cf: true}
+    name: retry-${{ matrix.site.d }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: |
+          python -m pip install --quiet --upgrade pip
+          python -m pip install --quiet curl_cffi playwright
+
+      - name: FlareSolverr
+        if: matrix.site.cf
+        run: |
+          docker run -d --name flaresolverr -p 8191:8191 -e LOG_LEVEL=error \
+            ghcr.io/flaresolverr/flaresolverr:latest || exit 1
+          for i in $(seq 1 45); do
+            if curl -sf http://127.0.0.1:8191/health >/dev/null 2>&1; then
+              echo "FLARE_URL=http://127.0.0.1:8191" >> "$GITHUB_ENV"; exit 0
+            fi
+            sleep 2
+          done
+          echo "flaresolverr not healthy" >&2
+
+      - name: Climb (with l5 hub + referer verify)
+        timeout-minutes: 9
+        run: |
+          set -o pipefail
+          timeout 380 python scripts/deep_sweep.py --domain "${{ matrix.site.d }}" \
+            --query "Thunderbolts 2025" --budget 240 -o out.json 2>&1 | tail -30
+          test -f out.json
+
+      - name: Verdict
+        if: always()
+        run: |
+          python - <<'PY'
+          import json, os
+          try:
+              r = json.load(open("out.json"))
+          except Exception as exc:
+              print(f"::warning::no out.json ({exc})"); raise SystemExit(0)
+          print(f"{r['domain']}: verdict={r['verdict']} blocker={r['blocker']} "
+                f"hubs={len(r['hubs'])} files={len(r['files'])} elapsed={r['elapsed_s']}s")
+          print("verify:", json.dumps(r.get("verify"))[:300])
+          for k, v in (r.get("ladder") or {}).items():
+              print(f"   {k:10} {v['status']:9} {str(v['detail'])[:120]}")
+          PY
+
+      - name: Keep the JSON
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: retry-${{ matrix.site.d }}
+          path: out.json
+          if-no-files-found: warn
+          retention-days: 3
