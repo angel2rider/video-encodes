@@ -684,7 +684,9 @@ class Run:
                         self.rec["hubs"].append(u)
                     if FILE_RE.search(u):
                         self.rec["files"].append(u); found.append(u)
-                    if any(h in u.lower() for h in FREE_HOSTS):
+                    host = urlparse(u).netloc.lower().removeprefix("www.")
+                    if (any(h in u.lower() for h in FREE_HOSTS)
+                            and host and not host.endswith(urlparse(self.base).netloc.lower())):
                         self.rec["hosts"].append(u); found.append(u)
 
                 pg.on("request", on_req)
