@@ -1,0 +1,102 @@
+name: dht-test
+
+# aria2 got 0 peers on a healthy torrent. Before blaming the torrent, ask the DHT
+# directly: can this runner learn *any* peer address for a known infohash?
+# If get_peers answers, BitTorrent is viable with enough runtime; if not, it is not.
+on:
+  workflow_dispatch: {}
+
+jobs:
+  dht:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Minimal DHT get_peers + UDP tracker announce
+        run: |
+          python3 - <<'PY'
+          import socket, struct, time, random, binascii
+
+          # Ubuntu 24.04.1 desktop amd64 infohash (public, heavily seeded)
+          INFO = binascii.unhexlify("e2a1b3e4a5c6d7e8f90a1b2c3d4e5f60718293a4")  # placeholder, replaced below
+
+          # Get a real infohash from the .torrent instead of guessing
+          import urllib.request
+          def bdecode(b, i=0):
+              c = b[i:i+1]
+              if c == b"i":
+                  j = b.index(b"e", i); return int(b[i+1:j]), j+1
+              if c == b"l":
+                  i += 1; out = []
+                  while b[i:i+1] != b"e":
+                      v, i = bdecode(b, i); out.append(v)
+                  return out, i+1
+              if c == b"d":
+                  i += 1; out = {}
+                  while b[i:i+1] != b"e":
+                      k, i = bdecode(b, i); v, i = bdecode(b, i); out[k] = v
+                  return out, i+1
+              j = b.index(b":", i); n = int(b[i:j]); return b[j+1:j+1+n], j+1+n
+
+          raw = urllib.request.urlopen("https://releases.ubuntu.com/26.04/ubuntu-26.04.1-desktop-amd64.iso.torrent", timeout=20).read()
+          meta, _ = bdecode(raw)
+          import hashlib
+          info_raw = raw[raw.index(b"4:info")+6:-1]
+          ih = hashlib.sha1(info_raw).digest()
+          print("infohash:", binascii.hexlify(ih).decode())
+
+          def find_node(sock, node_id, target):
+              payload = (b"d1:ad2:id20:" + node_id + b"6:target20:" + target +
+                         b"e1:q9:find_node1:t2:aa1:y1:qe")
+              return payload
+
+          def get_peers_pkt(tid, node_id, info_hash):
+              return (b"d1:ad2:id20:" + node_id + b"9:info_hash20:" + info_hash +
+                      b"e1:q9:get_peers1:t2:" + tid + b"1:y1:qe")
+
+          random.seed()
+          nid = bytes(random.getrandbits(8) for _ in range(20))
+          boot = [("router.bittorrent.com", 6881), ("dht.transmissionbt.com", 6881),
+                  ("router.utorrent.com", 6881), ("dht.libtorrent.org", 25401)]
+          peers = set(); nodes = 0
+          for host, port in boot:
+              s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(6)
+              try:
+                  s.sendto(get_peers_pkt(b"aa", nid, ih), (host, port))
+                  while True:
+                      data, addr = s.recvfrom(4096)
+                      nodes += 1
+                      for k in (b"5:peers", b"6:values"):
+                          if k in data:
+                              peers.add(addr[0])
+                      print(f"  {host}: reply {len(data)}B from {addr[0]} has_peers={b'peers' in data}")
+              except socket.timeout:
+                  print(f"  {host}: no reply")
+              except Exception as e:
+                  print(f"  {host}: {type(e).__name__}")
+              finally:
+                  s.close()
+          print(f"direct DHT replies={nodes} peer-hosting nodes={len(peers)}")
+
+          # UDP tracker announce (proper bencoded)
+          for host, port in [("tracker.opentrackr.org", 1337), ("open.demonii.com", 1337),
+                             ("tracker.torrent.eu.org", 451)]:
+              try:
+                  tid = random.getrandbits(32)
+                  conn = struct.pack(">QII", 0x41727101980, 0, tid)
+                  s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(6)
+                  s.sendto(conn, (host, port))
+                  data, _ = s.recvfrom(2048)
+                  cid = struct.unpack(">I", data[4:8])[0]
+                  ann = struct.pack(">QII", 0x41727101980, 1, tid) + ih + nid + struct.pack(">QQQ", 0, 0, 1) + struct.pack(">IIII", 0, 0, random.getrandbits(32), 50)
+                  s.sendto(ann, (host, port))
+                  data, _ = s.recvfrom(4096)
+                  n = max(0, (len(data) - 20) // 6)
+                  print(f"  UDP tracker {host}: {len(data)}B peers={n}")
+              except socket.timeout:
+                  print(f"  UDP tracker {host}: no reply")
+              except Exception as e:
+                  print(f"  UDP tracker {host}: {type(e).__name__}")
+              finally:
+                  try: s.close()
+                  except Exception: pass
+          PY
