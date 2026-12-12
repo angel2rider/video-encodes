@@ -44,6 +44,17 @@ INPUT_RE = re.compile(
 TEXT_INPUT_RE = re.compile(r"<input[^>]*type=[\"']text[\"']", re.I)
 TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.S | re.I)
 FILE_LINK_RE = re.compile(r"href=[\"'][^\"']*\.(mkv|mp4|avi)\b", re.I)
+# where the actual bytes tend to live behind a download page
+HUB_RE = re.compile(r"(hubcloud|gdflix|filepress|gofile|pixeldrain|1fichier|buzzheavier|"
+                    r"drive\.google|workupload|mega\.nz|akmfiles|hubdrive|katdrive|"
+                    r"magnet:\?|instadp|drive\.usercontent)", re.I)
+
+# most sites have no <form>: the search lives on a path. Try the usual shapes.
+SEARCH_PATTERNS = (
+    "/search/{q}", "/search/{q}/", "/?s={q}", "/index.php?s={q}", "/?q={q}",
+    "/search.php?q={q}", "/find/{q}", "/search/?q={q}", "/?search={q}",
+    "/search?keyword={q}", "/?key={q}", "/movies/search/{q}",
+)
 
 
 def get(url, timeout=20, **kw):
@@ -105,6 +116,26 @@ def probe(site, query):
                 break
         except Exception as e:
             rec["search_error"] = f"{type(e).__name__}: {str(e)[:100]}"
+
+    # no form found? try the well-known search paths (each site is different)
+    if not rec.get("search_hits") and not rec["challenge"]:
+        from urllib.parse import quote
+        for pat in SEARCH_PATTERNS:
+            cand = urljoin(rec["final_url"] or site["url"], pat.format(q=quote(query)))
+            try:
+                s2 = get(cand)
+            except Exception:
+                continue
+            if s2.status_code >= 400:
+                continue
+            body2 = s2.text or ""
+            hits = body2.lower().count(word)
+            if hits:
+                rec.update(search_url=cand, search_status=s2.status_code, search_hits=hits,
+                           search_file_links=len(FILE_LINK_RE.findall(body2)),
+                           search_hubs=sorted({h.lower() for h in HUB_RE.findall(body2)})[:4],
+                           search_pattern=pat, search_bytes=len(s2.content))
+                break
 
     # verdict
     if rec["challenge"]:
