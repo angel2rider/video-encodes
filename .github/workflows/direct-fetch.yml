@@ -1,0 +1,79 @@
+name: direct-fetch
+
+# Downloads one FilePress file over plain HTTPS on a GitHub runner, verifies it
+# is a real video, then deletes it. Only the verification report is uploaded.
+# No torrents, no debrid.
+on:
+  workflow_dispatch:
+    inputs:
+      file_ids:
+        description: "comma separated FilePress ids"
+        required: true
+        default: "695d2e5c7587707fbfcad656"
+      probe_mb:
+        description: "fetch at most this many MiB per file (default 64)"
+        required: false
+        default: "64"
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        file_id: ${{ fromJSON(format('["{0}"]', replace(github.event.inputs.file_ids, ',', '","'))) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -q curl_cffi
+
+      - name: disk before
+        run: df -h / | tail -1
+
+      - name: fetch + verify
+        id: fetch
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          python scripts/fetch_direct.py \
+            --file-id "${{ matrix.file_id }}" \
+            --out "film.mkv" \
+            --probe-mb "${{ github.event.inputs.probe_mb }}" \
+            --out-report "report-${{ matrix.file_id }}.json" 2>&1 | tee fetch.log
+          echo "code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: always delete the payload
+        if: always()
+        run: |
+          rm -f film.mkv
+          df -h / | tail -1
+
+      - name: summary
+        if: always()
+        run: |
+          {
+            echo "### file ${{ matrix.file_id }}"
+            echo '```'
+            tail -25 fetch.log 2>/dev/null || echo "no log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-${{ matrix.file_id }}
+          path: |
+            report-*.json
+            fetch.log
+          retention-days: 3
+          if-no-files-found: warn

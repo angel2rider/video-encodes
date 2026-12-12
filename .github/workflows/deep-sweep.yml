@@ -1,0 +1,141 @@
+name: deep-sweep
+
+# One runner per domain. Each job climbs deep_sweep.py's ladder on its own site:
+# l0 http -> l1 search -> l2 movie page -> l3 anchor labels -> l4 real browser with
+# request capture -> l6 Range-verify. Each job emits one out.json naming the rung it
+# died on and the blocker, so the merged table has no blank cells.
+#
+# Rows marked cf: true run a FlareSolverr container, because a runner's plain Chrome
+# cannot pass those interstitials; the script picks the cookies up via FLARE_URL.
+on:
+  workflow_dispatch:
+    inputs:
+      query:
+        description: search string
+        default: "Thunderbolts 2025"
+      budget:
+        description: seconds of per-site work
+        default: "150"
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        site:
+          - {d: "1vegamovies.baby", cf: false}
+          - {d: "1waves.gd", cf: false}
+          - {d: "av1core.pages.dev", cf: false}
+          - {d: "cinefy.cc", cf: false}
+          - {d: "cinetaro.to", cf: false}
+          - {d: "d3.downloadhub.tw", cf: false}
+          - {d: "ddlbase.com", cf: false}
+          - {d: "downloads-anymovies.co", cf: false}
+          - {d: "filmgo.live", cf: false}
+          - {d: "films.waploaded.com", cf: false}
+          - {d: "hdhub4u.fr", cf: false}
+          - {d: "hollymoviehd.cc", cf: false}
+          - {d: "kmmovies.shop", cf: false}
+          - {d: "modlist.in", cf: false}
+          - {d: "moviesnipipay.me", cf: false}
+          - {d: "multishows.top", cf: false}
+          - {d: "naijavault.com", cf: false}
+          - {d: "new.katmoviehd.top", cf: false}
+          - {d: "olamovies.dad", cf: false}
+          - {d: "ssrmovies.blue", cf: false}
+          - {d: "stagatv.com", cf: false}
+          - {d: "subsl.top", cf: false}
+          - {d: "tfpdl.se", cf: false}
+          - {d: "thenkiri.com", cf: false}
+          - {d: "tvshows.ac", cf: false}
+          - {d: "willowmovies.com", cf: false}
+          - {d: "xdmovies.com", cf: false}
+          - {d: "animeout.xyz", cf: true}
+          - {d: "animepahe.pw", cf: true}
+          - {d: "best-moviez.ws", cf: true}
+          - {d: "dramaday.me", cf: true}
+          - {d: "filmfans.org", cf: true}
+          - {d: "free-movies.to", cf: true}
+          - {d: "hindmoviez.cafe", cf: true}
+          - {d: "kimoitv.com", cf: true}
+          - {d: "mkvbase.site", cf: true}
+          - {d: "movieparadise.org", cf: true}
+          - {d: "psarips.is", cf: true}
+          - {d: "showbox.media", cf: true}
+          - {d: "fanedit.org", cf: true}
+    name: ${{ matrix.site.d }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install client
+        run: |
+          python -m pip install --quiet --upgrade pip
+          python -m pip install --quiet curl_cffi playwright
+          echo "chrome: $(command -v google-chrome || echo none)"
+
+      - name: Start FlareSolverr (challenge-protected sites only)
+        if: matrix.site.cf
+        run: |
+          docker run -d --name flaresolverr -p 8191:8191 \
+            -e LOG_LEVEL=error \
+            ghcr.io/flaresolverr/flaresolverr:latest || exit 1
+          for i in $(seq 1 45); do
+            if curl -sf http://127.0.0.1:8191/health >/dev/null 2>&1; then
+              echo "flaresolverr ready after ${i}s"
+              echo "FLARE_URL=http://127.0.0.1:8191" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "flaresolverr did not become healthy" >&2
+          docker logs flaresolverr 2>&1 | tail -20
+
+      - name: Climb the ladder
+        timeout-minutes: 8
+        run: |
+          set -o pipefail
+          timeout 300 python scripts/deep_sweep.py \
+            --domain "${{ matrix.site.d }}" \
+            --query "${{ inputs.query || 'Thunderbolts 2025' }}" \
+            --budget "${{ inputs.budget || '150' }}" \
+            -o out.json 2>&1 | tail -40
+          test -f out.json
+
+      - name: Verdict and summary
+        if: always()
+        run: |
+          python - <<'PY'
+          import json, os
+          try:
+              r = json.load(open("out.json"))
+          except Exception as exc:
+              print(f"::warning::no out.json ({exc})")
+              raise SystemExit(0)
+          print(f"{r['domain']}: verdict={r['verdict']} blocker={r['blocker']} "
+                f"hubs={len(r['hubs'])} files={len(r['files'])} hosts={len(r['hosts'])} "
+                f"elapsed={r['elapsed_s']}s")
+          for k, v in (r.get("ladder") or {}).items():
+              print(f"   {k:10} {v['status']:9} {v['detail'][:110]}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("| domain | verdict | blocker | hubs | files | secs | first hub |\n")
+              f.write("|---|---|---|---|---|---|---|\n")
+              first = r['hubs'][0] if r['hubs'] else '-'
+              f.write(f"| {r['domain']} | {r['verdict']} | {r['blocker'] or '-'} | "
+                      f"{len(r['hubs'])} | {len(r['files'])} | {r['elapsed_s']} | {first} |\n")
+          PY
+
+      - name: Keep the JSON
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sweep-${{ matrix.site.d }}
+          path: out.json
+          if-no-files-found: warn
+          retention-days: 3
