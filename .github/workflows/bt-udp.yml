@@ -1,0 +1,23 @@
+name: bt-udp
+
+# UDP trackers answer from the runner (2 peers on opentrackr), HTTP announce did not.
+# So: same legal Ubuntu torrent, but with UDP trackers added explicitly and 3 minutes.
+on:
+  workflow_dispatch: {}
+
+jobs:
+  bt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - run: sudo apt-get -qq update >/dev/null && sudo apt-get -qq install -y aria2 >/dev/null
+      - name: Download with UDP trackers
+        run: |
+          curl -s --max-time 20 -o /tmp/u.torrent https://releases.ubuntu.com/26.04/ubuntu-26.04.1-desktop-amd64.iso.torrent
+          mkdir -p /tmp/dl3
+          TRACKERS="udp://tracker.opentrackr.org:1337/announce,udp://tracker.torrent.eu.org:451/announce,udp://open.stealth.si:80/announce,udp://tracker.openbittorrent.com:6969/announce"
+          timeout 200 aria2c --dir=/tmp/dl3 --seed-time=0 --follow-torrent=true \
+            --bt-tracker="$TRACKERS" --bt-max-peers=100 --enable-dht=true \
+            --enable-peer-exchange=true --console-log-level=notice --summary-interval=15 \
+            --bt-stop-timeout=120 /tmp/u.torrent 2>&1 | grep -E "CN:|DL:|NOTICE|ERROR" | head -20
+          echo "--- bytes ---"; du -sb /tmp/dl3; ls -la /tmp/dl3 | head -4
