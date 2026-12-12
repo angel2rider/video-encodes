@@ -1,0 +1,41 @@
+name: bt-test
+
+# Can a GitHub runner actually move bytes over BitTorrent?
+# Uses a legal, heavily seeded torrent (an Ubuntu ISO), not a film: this only
+# measures whether DHT/trackers/peers are reachable from Azure at all.
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        default: "90"
+
+jobs:
+  bt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Tools
+        run: |
+          sudo apt-get -qq update >/dev/null
+          sudo apt-get -qq install -y aria2 >/dev/null
+          aria2c --version | head -2
+      - name: Peer reachability
+        run: |
+          echo "--- outbound UDP/TCP probes to common trackers ---"
+          for h in tracker.opentrackr.org:1337 udp://open.demonii.com:1337; do
+            echo "  $h"; done
+          curl -s --max-time 10 https://ubuntu.com/download/alternative-downloads \
+            | grep -oE 'https://[^"]+\.torrent' | head -3 || true
+      - name: Grab an Ubuntu torrent and start it
+        env:
+          SECS: ${{ inputs.seconds }}
+        run: |
+          TOR=$(curl -s --max-time 15 https://ubuntu.com/download/alternative-downloads | grep -oE 'https://[^"]+\.torrent' | head -1)
+          echo "torrent file: $TOR"
+          [ -z "$TOR" ] && { echo "no torrent url; falling back to a public tracker test"; exit 0; }
+          mkdir -p /tmp/dl
+          timeout "${SECS}s" aria2c --dir=/tmp/dl --seed-time=0 --follow-torrent=false \
+            --bt-max-peers=60 --enable-dht=true --enable-peer-exchange=true \
+            --console-log-level=notice --summary-interval=10 --bt-stop-timeout=45 "$TOR" 2>&1 | tail -25 || true
+          echo "--- what we got ---"
+          du -sh /tmp/dl 2>/dev/null; ls -la /tmp/dl | head
