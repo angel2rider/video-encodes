@@ -282,6 +282,21 @@ def _proxy():
     return {"http": raw, "https": raw}
 
 
+SOLVED_HOSTS = set()
+
+
+def ensure_host(url, keeper, verbose=True):
+    """Cloudflare scopes cf_clearance per host. Solving against the proxy host
+    leaves a.111477.xyz (the listing) still challenged, so solve for the host we
+    are about to query -- once per process per host."""
+    host = url.split("/")[2]
+    if host in SOLVED_HOSTS:
+        return
+    if (os.environ.get("CF_SOLVER") or "chrome").lower() == "flaresolverr":
+        keeper.state = cfclear.ensure_clearance(force=True, url=url, verbose=verbose)
+    SOLVED_HOSTS.add(host)
+
+
 def get_html(url, keeper, timeout=60, attempts=4):
     """GET an unchallenged page, honouring 429/403 from the listing host."""
     r = None
@@ -303,10 +318,14 @@ def get_html(url, keeper, timeout=60, attempts=4):
             return r
         if r.status_code == 429:
             try:
-                wait = float(r.headers.get("retry-after") or 10)
+                wait = float(r.headers.get("retry-after") or 15)
             except ValueError:
-                wait = 10.0
+                wait = 15.0
+            log(f"  [429] throttled on {url[:60]} - cooling down {wait:.0f}s")
             keeper.penalise(wait)
+            if i + 1 >= attempts:
+                log("  [429] repeated - re-solving clearance")
+                keeper.refresh(gen, url=url)
             continue
         if r.status_code == 403:
             body = (r.content or b"")[:200].decode("utf-8", "replace").replace("\n", " ")
@@ -397,6 +416,7 @@ def select_releases(releases, args):
 
 def cmd_add(args):
     keeper = Keeper()
+    ensure_host(BASE + "/movies/", keeper)   # solve for the listing host first
     q = Queue()
     targets = []  # (title, page_url)
 
