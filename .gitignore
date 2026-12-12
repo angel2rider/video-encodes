@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+downloads/
+queue.db
+queue.db-*
+.cf_state.json
+.cf_chrome_profile/
+.cf_chrome.log
+.movies_index.json
+.massdl_index.json
+.aria*.txt
+.aria.log
+*.part
+*.seg[0-9][0-9][0-9]
+verify-report.json
+plan.txt

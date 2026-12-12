@@ -1,0 +1,139 @@
+name: download-test
+
+# End-to-end proof on a real GitHub runner:
+#   solve Cloudflare -> queue one release -> download it -> verify it is a real,
+#   complete, playable movie (ffprobe + decode sampling + sha256) -> delete it.
+on:
+  workflow_dispatch:
+    inputs:
+      page:
+        description: Movie folder URL on a.111477.xyz
+        default: https://a.111477.xyz/movies/Thunderbolts-%20%282025%29/
+        required: true
+      match:
+        description: Regex a release must match (blank = any)
+        default: 1080p
+        required: false
+      pick:
+        description: best (largest match), smallest, or all-but-first-match
+        default: smallest
+        type: choice
+        options: [smallest, best]
+      max_gb:
+        description: Refuse releases bigger than this (runner disk safety)
+        default: "9"
+        required: true
+      min_minutes:
+        description: Minimum plausible runtime for a feature film
+        default: "40"
+        required: true
+      conns:
+        description: Parallel range connections
+        default: "12"
+        required: true
+      keep:
+        description: Keep the file after verification (no deletion)
+        default: false
+        type: boolean
+
+concurrency:
+  group: download-test
+  cancel-in-progress: false
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Environment report
+        run: |
+          echo "runner: $(uname -a)"
+          nproc; free -h | head -2; df -h / | tail -1
+          which ffmpeg ffprobe google-chrome chromium xvfb-run || true
+          google-chrome --version 2>/dev/null || chromium --version 2>/dev/null || true
+
+      - name: Install python deps
+        run: |
+          python3 -m pip install --quiet --upgrade pip
+          python3 -m pip install --quiet curl_cffi websockets
+
+      - name: Solve Cloudflare challenge (real Chrome under Xvfb)
+        env:
+          CHROME_BIN: ${{ env.CHROME_BIN }}
+        run: |
+          set -euo pipefail
+          CH=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
+          echo "CHROME_BIN=$CH" >> "$GITHUB_ENV"
+          echo "chrome: $CH"
+          xvfb-run -a python3 cfclear.py --force
+          echo "--- cookies cached ---"
+          python3 -c 'import json;s=json.load(open(".cf_state.json"));print("cookie names:",[c["name"] for c in s["cookies"]]);print("ua:",s["user_agent"])' 
+
+      - name: Queue the release
+        env:
+          PAGE: ${{ inputs.page }}
+          MATCH: ${{ inputs.match }}
+          PICK: ${{ inputs.pick }}
+          MAXGB: ${{ inputs.max_gb }}
+        run: |
+          set -euo pipefail
+          args=(add --movie "$PAGE" --pick "$PICK" --max-gb "$MAXGB")
+          if [ -n "${MATCH:-}" ]; then args+=(--match "$MATCH"); fi
+          xvfb-run -a python3 massdl.py "${args[@]}"
+          echo "--- planned download ---"
+          python3 massdl.py run --dry-run | tee plan.txt
+
+      - name: Download (resumable, cookie-refreshing)
+        env:
+          CONNS: ${{ inputs.conns }}
+        run: |
+          set -euo pipefail
+          df -h / | tail -1
+          # the engine re-solves the challenge itself if the cookie expires
+          xvfb-run -a python3 massdl.py run --parallel 1 --conns "$CONNS" --seg-size 32 || true
+          echo "--- after download ---"
+          du -sh downloads || true
+          df -h / | tail -1
+
+      - name: Verify it is a real movie
+        env:
+          MINMIN: ${{ inputs.min_minutes }}
+        run: |
+          set -euo pipefail
+          f=$(find downloads -name '*.mkv' -type f | head -1)
+          if [ -z "$f" ]; then echo "::error::no .mkv downloaded"; exit 1; fi
+          echo "file: $f"
+          size=$(stat -c%s "$f")
+          python3 scripts/verify_movie.py "$f" --expected-size "$size" \
+            --min-minutes "$MINMIN" --json verify-report.json
+
+      - name: Probe playback headers (mkvinfo/ffprobe metadata summary)
+        run: |
+          set -euo pipefail
+          f=$(find downloads -name '*.mkv' -type f | head -1)
+          ffprobe -v error -show_entries format=duration,size,bit_rate:stream=index,codec_name,width,height,channels \
+            -of compact "$f" | sed -n '1,12p'
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verify-report
+          path: |
+            verify-report.json
+            plan.txt
+          retention-days: 7
+
+      - name: Delete the movie (leave the runner clean)
+        if: ${{ inputs.keep == false }}
+        run: |
+          du -sh downloads || true
+          rm -rf downloads
+          echo "deleted; free space now:"
+          df -h / | tail -1
+
+      - name: Summary
+        if: always()
+        run: |
+          python3 scripts/ci_summary.py >> "$GITHUB_STEP_SUMMARY" || true

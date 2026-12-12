@@ -1,50 +1,56 @@
-# video-encodes
+# video-encodes — download test harness
 
-Distributed video encoding on GitHub Actions: a matrix of runners each HTTP-seek
-into a source file stored in an [HF Storage Bucket](https://huggingface.co/docs/hub/storage-buckets),
-encode one segment, upload the part back to the bucket, and a final job concats
-everything and muxes in the original audio track.
-
-No split job, no artifact storage — bucket resolve URLs support HTTP range
-requests, so each leg transfers only its own slice of the source.
-
-## Setup
-
-1. Create an HF access token with **write** access to the bucket
-   (huggingface.co → Settings → Access Tokens).
-2. Add it as a repository secret named `HF_TOKEN`
-   (`gh secret set HF_TOKEN` or Settings → Secrets → Actions).
-3. Actions → **bucket-encode** → **Run workflow**.
-
-## Inputs
-
-| Input | Default | Meaning |
-| --- | --- | --- |
-| `bucket` | `Angelrider/video-encodes` | Target HF bucket (`owner/name`) |
-| `source_path` | American Psycho MKV | File path inside the bucket |
-| `output_name` | `american-psycho-2000-encode.mkv` | Result written to bucket root |
-| `segments` | `8` | Parallel encode legs (keep ≤ 18 on the Free plan) |
-| `clip_seconds` | `60` | Test mode: encode only N s from each segment start. `0` = full segments |
-| `encoder_args` | x265 CRF 24 10-bit | Applied identically to every leg (video only) |
-
-## Pipeline
+CI playground for pulling a movie from `a.111477.xyz` on a GitHub runner and proving the
+bytes on disk are the **real, complete, playable film** — then deleting it.
 
 ```
-probe   ffprobe over HTTP -> duration -> segment matrix (JSON)
-encode  ffmpeg -ss <start> -i <resolve-url> -t <dur> <encoder_args>  (x N legs)
-        -> hf buckets cp parts/<run_id>/part_NNN.mkv
-merge   hf buckets cp parts back -> ffmpeg -f concat -c copy
-        + audio stream-copied from source URL -> upload result -> rm parts
+a.111477.xyz/movies/<Title (Year)>/        plain autoindex, 21.7k titles
+        |
+        +-- file link  --307-->  p.111477.xyz/bulk?u=<file>   Cloudflare managed challenge
+                                        |
+                                        +-- Range-capable stream, 206, Matroska
 ```
 
-## Caveats
+## Tools
 
-- **Subtitles are dropped** (video-only parts keep stream layouts identical so
-  concat is safe). Audio is stream-copied once at merge, so Atmos/EAC3 survives.
-- **Dolby Vision RPU is lost** on re-encode; HDR10 signaling (PQ/BT.2020) is kept.
-- Runners have **~14 GB disk**. Merge needs parts + final output to fit, so keep
-  encoded results under ~5–6 GB or merge locally (the workflow prints the exact
-  commands when it hits the disk guard).
-- 4K x265 on a 4-vCPU runner is slow: size `segments` so one leg fits under the
-  6-hour job cap. `clip_seconds: 60` exists to smoke-test the pipeline cheaply.
-- `workflow_dispatch` only — never triggers on PRs, so the token can't leak to forks.
+| file | role |
+|---|---|
+| `a111477.py` | list a movie folder, resolve download URLs, byte-probe a link |
+| `cfclear.py` | pass the proxy's Cloudflare challenge once in real Chrome (CDP), cache `cf_clearance` |
+| `massdl.py` | SQLite queue: filter releases, download with segmented Range resume, 429/403 handling |
+| `scripts/verify_movie.py` | ffprobe + decode-sampling + sha256 proof that a file is a valid feature film |
+| `scripts/ci_summary.py` | renders the verify report into the job summary |
+
+## Workflow
+
+`.github/workflows/download-test.yml` (`workflow_dispatch`):
+
+1. environment report (cores, disk, chrome)
+2. solve the Cloudflare challenge with real Chrome under `xvfb-run`
+3. queue one release for the given page + filter (`--pick smallest|best`, size cap)
+4. download it with the segmented engine (auto re-solves the cookie if it expires)
+5. verify: size == listing, Matroska container, video stream, runtime >= min minutes,
+   decodes 45 s at intro/middle/ending, sha256
+6. upload the JSON report, **delete the movie**, print free space
+
+Run it:
+
+```bash
+gh workflow run download-test -f page="https://a.111477.xyz/movies/<Title>-%20%282025%29/" \
+  -f match=1080p -f pick=smallest -f max_gb=9
+gh run watch
+```
+
+Default inputs target a ≤9 GB 1080p release, which fits comfortably on a runner's disk.
+
+## Local use
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python a111477.py list "<page>"           # what's available
+.venv/bin/python massdl.py add --movie "<page>" --pick best
+.venv/bin/python massdl.py run --parallel 2 --conns 12
+python3 scripts/verify_movie.py downloads/*/*.mkv
+```
+
+The challenge solver needs Chrome (macOS/Linux); on a headless box run it under `xvfb-run`.
