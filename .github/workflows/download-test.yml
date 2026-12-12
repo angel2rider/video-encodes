@@ -59,17 +59,25 @@ jobs:
           python3 -m pip install --quiet --upgrade pip
           python3 -m pip install --quiet curl_cffi websockets
 
-      - name: Solve Cloudflare challenge (real Chrome under Xvfb)
-        env:
-          CHROME_BIN: ${{ env.CHROME_BIN }}
+      - name: Solve Cloudflare challenge (Chrome under Xvfb, FlareSolverr fallback)
         run: |
-          set -euo pipefail
+          set -uo pipefail
           CH=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
           echo "CHROME_BIN=$CH" >> "$GITHUB_ENV"
           echo "chrome: $CH"
-          xvfb-run -a -s "-screen 0 1280x1024x24" python3 cfclear.py --force --timeout 240
+          if xvfb-run -a -s "-screen 0 1280x1024x24" python3 cfclear.py --force --timeout 180; then
+            echo "solved with runner Chrome"
+          else
+            echo "::warning::runner Chrome could not clear the challenge - trying FlareSolverr"
+            docker run -d --name flaresolverr -p 8191:8191 \
+              -e LOG_LEVEL=warning ghcr.io/flaresolverr/flaresolverr:latest
+            for i in $(seq 1 60); do
+              curl -sf http://127.0.0.1:8191/health >/dev/null 2>&1 && break; sleep 2
+            done
+            CF_SOLVER=flaresolverr python3 cfclear.py --force
+          fi
           echo "--- cookies cached ---"
-          python3 -c 'import json;s=json.load(open(".cf_state.json"));print("cookie names:",[c["name"] for c in s["cookies"]]);print("ua:",s["user_agent"])'
+          python3 -c 'import json;s=json.load(open(".cf_state.json"));print("cookie names:",[c["name"] for c in s["cookies"]]);print("ua:",s["user_agent"]);print("solver:",s.get("solver","chrome"))'
 
       - name: Smoke probe with the fresh cookie
         run: |
@@ -146,6 +154,7 @@ jobs:
           path: |
             verify-report.json
             plan.txt
+            cf_debug.png
           retention-days: 7
 
       - name: Delete the movie (leave the runner clean)

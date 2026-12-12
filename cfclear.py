@@ -211,6 +211,57 @@ def _solved_title(title, body_text, cookies):
     return True
 
 
+
+def _turnstile_box(cdp):
+    """Bounding box of the Cloudflare Turnstile iframe, if one is on the page."""
+    return cdp.js("""(() => {
+      const frames = [...document.querySelectorAll('iframe')];
+      const t = frames.find(f => (f.src||'').includes('challenges.cloudflare.com'));
+      if (!t) return null;
+      const r = t.getBoundingClientRect();
+      if (!r.width || !r.height) return null;
+      return {x: r.x, y: r.y, w: r.width, h: r.height};
+    })()""")
+
+
+def _click(cdp, x, y):
+    for kind, extra in (("mouseMoved", {}),
+                        ("mousePressed", {"button": "left", "clickCount": 1}),
+                        ("mouseReleased", {"button": "left", "clickCount": 1})):
+        cdp.call("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, "buttons": 1 if "Pressed" in kind else 0, **extra})
+
+
+def try_solve_turnstile(cdp):
+    """Managed challenges often render a checkbox that only a real click clears.
+    CDP mouse events are trusted, so clicking the widget's checkbox works."""
+    box = _turnstile_box(cdp)
+    if not box:
+        return False
+    # the checkbox sits at the vertical centre of the left edge
+    x, y = box["x"] + 30, box["y"] + box["h"] / 2
+    _click(cdp, x, y)
+    time.sleep(1.5)
+    _click(cdp, box["x"] + box["w"] / 2, box["y"] + box["h"] / 2)  # widget fallback
+    return True
+
+
+def save_debug(cdp, tag="cf_debug"):
+    """Screenshot + DOM text so a failed solve is diagnosable from CI logs."""
+    try:
+        shot = cdp.call("Page.captureScreenshot", {"format": "png"}).get("data")
+        if shot:
+            import base64
+            out = HERE / f"{tag}.png"
+            out.write_bytes(base64.b64decode(shot))
+            print(f"  debug screenshot: {out}", file=sys.stderr)
+        text = cdp.js("document.body ? document.body.innerText.slice(0,600) : ''") or ""
+        boxes = cdp.js("""[...document.querySelectorAll('iframe')].map(f => f.src).slice(0,5)""")
+        print(f"  debug page text: {text[:300]!r}", file=sys.stderr)
+        print(f"  debug iframes: {boxes}", file=sys.stderr)
+    except Exception as e:
+        print(f"  debug capture failed: {e}", file=sys.stderr)
+
+
 def get_clearance(target_url=PROBE, headed=False, timeout=90, verbose=True):
     """Return dict {cookies, user_agent, ts, origin}. Raises on failure."""
     port = _free_port()
@@ -222,10 +273,15 @@ def get_clearance(target_url=PROBE, headed=False, timeout=90, verbose=True):
         try:
             cdp.call("Network.enable")
             cdp.call("Page.enable")
+            try:
+                cdp.call("Page.bringToFront")
+            except Exception:
+                pass
             cdp.call("Page.navigate", {"url": target_url})
 
             end = time.time() + timeout
             last = ""
+            clicked = 0
             while time.time() < end:
                 time.sleep(2.5)
                 title = cdp.js("document.title") or ""
@@ -248,6 +304,13 @@ def get_clearance(target_url=PROBE, headed=False, timeout=90, verbose=True):
                 if verbose and title != last:
                     print(f"  ... waiting on challenge (title={title!r})", file=sys.stderr)
                     last = title
+                # interactive Turnstile: click the checkbox, trusted event
+                if "just a moment" in title.lower():
+                    if try_solve_turnstile(cdp):
+                        clicked += 1
+                        if verbose:
+                            print(f"  ... clicked turnstile widget (#{clicked})", file=sys.stderr)
+            save_debug(cdp)
             raise SystemExit("Timed out waiting for the Cloudflare challenge to be solved.")
         finally:
             cdp.close()
@@ -283,6 +346,9 @@ def cookie_header(state):
 def ensure_clearance(force=False, headed=False, verbose=True):
     if os.environ.get("CF_A111477_FORCE"):
         force = True
+    solver = (os.environ.get("CF_SOLVER") or "chrome").lower()
+    if solver == "flaresolverr":
+        return get_clearance_flaresolverr()
     if not force:
         state = load_cache()
         if state:
@@ -312,3 +378,48 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# --------------------------------------------------------------------------- #
+# optional second solver: FlareSolverr (undetected-chromedriver)
+# --------------------------------------------------------------------------- #
+def get_clearance_flaresolverr(url=PROBE, endpoint=None, max_timeout_ms=120000):
+    """Ask a running FlareSolverr for a solved session.
+
+    FlareSolverr drives a patched Chromium via undetected-chromedriver, which
+    survives managed challenges that plain Chrome automation fails (datacenter
+    IPs especially). Returns the same state dict shape as get_clearance().
+    """
+    import urllib.error
+
+    endpoint = (endpoint or os.environ.get("FLARESOLVERR_URL") or "http://127.0.0.1:8191").rstrip("/")
+    payload = json.dumps(
+        {"cmd": "request.get", "url": url, "maxTimeout": max_timeout_ms}
+    ).encode()
+    req = urllib.request.Request(
+        endpoint + "/v1", data=payload,
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=max_timeout_ms / 1000 + 30) as r:
+        res = json.loads(r.read() or b"{}")
+    sol = res.get("solution") or {}
+    cookies = [
+        {"name": c["name"], "value": c["value"], "domain": c.get("domain", ".111477.xyz"), "path": c.get("path", "/")}
+        for c in sol.get("cookies", [])
+    ]
+    if not any(c["name"] == "cf_clearance" for c in cookies):
+        raise SystemExit(
+            f"FlareSolverr did not produce cf_clearance (status={res.get('status')}, "
+            f"message={str(res.get('message'))[:200]})"
+        )
+    st = {"origin": "https://p.111477.xyz", "cookies": cookies,
+          "user_agent": sol.get("userAgent") or UA_DEFAULT_FALLBACK, "ts": int(time.time()),
+          "solver": "flaresolverr"}
+    save_cache(st)
+    return st
+
+
+UA_DEFAULT_FALLBACK = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/158.0.0.0 Safari/537.36"
+)
