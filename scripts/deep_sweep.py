@@ -42,6 +42,23 @@ UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/158.0.0.0 Safari/537.36")
 
 FILE_RE = re.compile(r"\.(mkv|mp4|avi|m4v|mov)(\?|#|$)", re.I)
+# ad/analytics/player CDNs: they serve real video bytes (a 1 MiB ad passes a Range
+# magic check and looks exactly like a hit), so they must be excluded by host, not
+# by content. Without this, an interstitial's preroll reads as "DIRECT FILE".
+AD_HOSTS = ("2mdn.net", "doubleclick", "googlevideo", "google-analytics", "googletagmanager",
+            "gstatic", "vidverto", "adservice", "adsystem", "imasdk", "amazon-adsystem",
+            "adnxs", "criteo", "taboola", "outbrain", "popads", "propellerads", "hilltopads")
+ASSET_RE = re.compile(r"\.(png|jpe?g|gif|svg|webp|ico|css|js|woff2?)($|\?)", re.I)
+
+
+def is_noise(u: str) -> bool:
+    """True for URLs that can never be the film."""
+    ul = u.lower()
+    if any(h in ul for h in AD_HOSTS):
+        return True
+    if ASSET_RE.search(ul):
+        return True
+    return "/collect?v=" in ul or "/pagead/" in ul
 HUB_HOSTS = ("hubcloud", "gdflix", "filepress", "hubdrive", "katdrive", "akmfiles", "hblinks",
              "instantlinks", "gdlink", "filebee", "hubcdn", "gpdl")
 # direct-ish hosts that a plain HTTPS client can pull without any account
@@ -524,6 +541,8 @@ class Run:
 
                     def on_req(r):
                         u = r.url
+                        if is_noise(u):
+                            return
                         if FILE_RE.search(u) and not re.search(r"\.(css|js|png|jpg|gif|svg|woff)", u, re.I):
                             rec["files"].append(u)
                         if any(h in u.lower() for h in HUB_HOSTS):
@@ -659,6 +678,8 @@ class Run:
 
                 def on_req(r):
                     u = r.url
+                    if is_noise(u):
+                        return
                     if any(h in u.lower() for h in HUB_HOSTS):
                         self.rec["hubs"].append(u)
                     if FILE_RE.search(u):
@@ -703,7 +724,8 @@ class Run:
 
     # ---------------------------------------------------------------- l6
     def l6_verify(self):
-        pool = [u for u in self.rec["files"] + self.rec["hosts"] if u.startswith("http")]
+        pool = [u for u in self.rec["files"] + self.rec["hosts"]
+                if u.startswith("http") and not is_noise(u)]
         pool = [u for u in pool if not any(bad in u.lower() for bad in
                                            (".css", ".js", ".png", ".jpg", ".gif", ".svg", "sprite"))]
         if not pool:

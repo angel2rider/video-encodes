@@ -1,0 +1,62 @@
+name: recheck
+
+# The three sites whose "hit" was an ad/analytics URL, plus filmgo (which dropped out
+# of the second run). Re-climbed with the ad-host denylist active, so the report does
+# not rest on post-processing a stale JSON.
+on:
+  workflow_dispatch: {}
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        site:
+          - {d: "modlist.in", cf: false}
+          - {d: "showbox.media", cf: true}
+          - {d: "movieparadise.org", cf: true}
+          - {d: "filmgo.live", cf: false}
+    name: recheck-${{ matrix.site.d }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: |
+          python -m pip install --quiet curl_cffi playwright
+      - name: FlareSolverr
+        if: matrix.site.cf
+        run: |
+          docker run -d --name flaresolverr -p 8191:8191 -e LOG_LEVEL=error \
+            ghcr.io/flaresolverr/flaresolverr:latest
+          for i in $(seq 1 45); do
+            curl -sf http://127.0.0.1:8191/health >/dev/null 2>&1 && {
+              echo "FLARE_URL=http://127.0.0.1:8191" >> "$GITHUB_ENV"; exit 0; }
+            sleep 2
+          done
+      - name: Climb
+        timeout-minutes: 8
+        run: |
+          set -o pipefail
+          timeout 340 python scripts/deep_sweep.py --domain "${{ matrix.site.d }}" \
+            --query "Thunderbolts 2025" --budget 260 -o out.json 2>&1 | tail -25
+          test -f out.json
+      - name: Verdict
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          r = json.load(open("out.json"))
+          print(f"{r['domain']}: {r['verdict']} blocker={r['blocker']} "
+                f"hubs={len(r['hubs'])} files={len(r['files'])} hosts={len(r['hosts'])}")
+          print("verify:", json.dumps(r.get("verify"))[:200])
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: recheck-${{ matrix.site.d }}
+          path: out.json
+          if-no-files-found: warn
+          retention-days: 3
