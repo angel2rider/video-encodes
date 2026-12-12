@@ -365,20 +365,6 @@ def ensure_clearance(force=False, headed=False, verbose=True):
     return state
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Grab a cf_clearance cookie for p.111477.xyz")
-    ap.add_argument("--force", action="store_true", help="ignore cache, solve again")
-    ap.add_argument("--headed", action="store_true", help="show the Chrome window")
-    ap.add_argument("--timeout", type=int, default=90, help="seconds to wait for the challenge")
-    a = ap.parse_args()
-    st = get_clearance(headed=a.headed, timeout=a.timeout) if a.timeout != 90 else ensure_clearance(force=a.force, headed=a.headed)
-    save_cache(st)
-    print(json.dumps({"cookies": [c["name"] for c in st["cookies"]], "user_agent": st["user_agent"]}, indent=2))
-
-
-if __name__ == "__main__":
-    main()
-
 
 # --------------------------------------------------------------------------- #
 # optional second solver: FlareSolverr (undetected-chromedriver)
@@ -423,3 +409,18 @@ UA_DEFAULT_FALLBACK = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/158.0.0.0 Safari/537.36"
 )
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Grab a cf_clearance cookie for p.111477.xyz")
+    ap.add_argument("--force", action="store_true", help="ignore cache, solve again")
+    ap.add_argument("--headed", action="store_true", help="show the Chrome window")
+    ap.add_argument("--timeout", type=int, default=90, help="seconds to wait for the challenge")
+    a = ap.parse_args()
+    st = get_clearance(headed=a.headed, timeout=a.timeout) if a.timeout != 90 else ensure_clearance(force=a.force, headed=a.headed)
+    save_cache(st)
+    print(json.dumps({"cookies": [c["name"] for c in st["cookies"]], "user_agent": st["user_agent"]}, indent=2))
+
+
+if __name__ == "__main__":
+    main()
