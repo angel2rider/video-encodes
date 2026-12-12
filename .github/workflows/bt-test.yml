@@ -34,8 +34,8 @@ jobs:
           echo "torrent file: $TOR"
           [ -z "$TOR" ] && { echo "no torrent url; falling back to a public tracker test"; exit 0; }
           mkdir -p /tmp/dl
-          timeout "${SECS}s" aria2c --dir=/tmp/dl --seed-time=0 --follow-torrent=false \
+          timeout "${SECS}s" aria2c --dir=/tmp/dl --seed-time=0 --follow-torrent=true \
             --bt-max-peers=60 --enable-dht=true --enable-peer-exchange=true \
-            --console-log-level=notice --summary-interval=10 --bt-stop-timeout=45 "$TOR" 2>&1 | tail -25 || true
+            --console-log-level=notice --summary-interval=10 --bt-stop-timeout=30 "$TOR" 2>&1 | tail -25 || true
           echo "--- what we got ---"
           du -sh /tmp/dl 2>/dev/null; ls -la /tmp/dl | head
