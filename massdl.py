@@ -273,6 +273,15 @@ def _import_html():
     return _h
 
 
+def _proxy():
+    """Optional upstream proxy: lets a runner exit through a residential IP
+    (needed because cf_clearance is bound to the solving IP)."""
+    raw = os.environ.get("MASS_PROXY") or os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+    if not raw:
+        return None
+    return {"http": raw, "https": raw}
+
+
 def get_html(url, keeper, timeout=60, attempts=4):
     """GET an unchallenged page, honouring 429/403 from the listing host."""
     r = None
@@ -280,8 +289,10 @@ def get_html(url, keeper, timeout=60, attempts=4):
         keeper.wait_cooldown()
         gen = keeper.gen()
         try:
-            r = http.get(url, impersonate="chrome", timeout=timeout,
-                         headers={"User-Agent": UA_DEFAULT, "Accept": "text/html,*/*"})
+            # the cookie is UA-bound: always send the UA that minted it
+            ua = (keeper.state.get("user_agent") if keeper and keeper.state else None) or UA_DEFAULT
+            r = http.get(url, impersonate="chrome", timeout=timeout, proxies=_proxy(),
+                         headers={"User-Agent": ua, "Accept": "text/html,*/*"})
         except Exception as e:  # network hiccup -> backoff
             if i + 1 == attempts:
                 raise
@@ -666,6 +677,7 @@ class PyEngine:
                     impersonate="chrome",
                     timeout=90,
                     stream=True,
+                    proxies=_proxy(),
                 )
             except Exception as e:
                 log(f"  [net] {row['name'][:40]} seg{idx}: {type(e).__name__}")

@@ -59,22 +59,27 @@ jobs:
           python3 -m pip install --quiet --upgrade pip
           python3 -m pip install --quiet curl_cffi websockets
 
-      - name: Solve Cloudflare challenge (Chrome under Xvfb, FlareSolverr fallback)
+      - name: Solve Cloudflare challenge (FlareSolverr, Chrome as backup)
         run: |
           set -uo pipefail
           CH=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
           echo "CHROME_BIN=$CH" >> "$GITHUB_ENV"
-          echo "chrome: $CH"
-          if xvfb-run -a -s "-screen 0 1280x1024x24" python3 cfclear.py --force --timeout 180; then
-            echo "solved with runner Chrome"
+          echo "runner chrome: $CH"
+
+          # Runner IPs are datacenter ranges: plain CDP-driven Chrome hits the
+          # stricter managed challenge and never clears it, but FlareSolverr's
+          # undetected-chromedriver does. So it goes first here.
+          docker run -d --name flaresolverr -p 8191:8191 \
+            -e LOG_LEVEL=warning ghcr.io/flaresolverr/flaresolverr:latest
+          for i in $(seq 1 60); do
+            curl -sf http://127.0.0.1:8191/health >/dev/null 2>&1 && break; sleep 2
+          done
+
+          if CF_SOLVER=flaresolverr python3 cfclear.py --force; then
+            echo "solved with FlareSolverr"
           else
-            echo "::warning::runner Chrome could not clear the challenge - trying FlareSolverr"
-            docker run -d --name flaresolverr -p 8191:8191 \
-              -e LOG_LEVEL=warning ghcr.io/flaresolverr/flaresolverr:latest
-            for i in $(seq 1 60); do
-              curl -sf http://127.0.0.1:8191/health >/dev/null 2>&1 && break; sleep 2
-            done
-            CF_SOLVER=flaresolverr python3 cfclear.py --force
+            echo "::warning::FlareSolverr failed - trying runner Chrome under Xvfb"
+            xvfb-run -a -s "-screen 0 1280x1024x24" python3 cfclear.py --force --timeout 180
           fi
           echo "--- cookies cached ---"
           python3 -c 'import json;s=json.load(open(".cf_state.json"));print("cookie names:",[c["name"] for c in s["cookies"]]);print("ua:",s["user_agent"]);print("solver:",s.get("solver","chrome"))'

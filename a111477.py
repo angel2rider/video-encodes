@@ -82,12 +82,23 @@ def human(n: int) -> str:
     return str(n)
 
 
+def _proxy():
+    raw = os.environ.get("MASS_PROXY") or os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+    return {"http": raw, "https": raw} if raw else None
+
+
 def get_html(url: str, timeout=60, attempts=4):
     """GET a page from the (unchallenged) listing host, honouring 429s."""
     r = None
     for i in range(attempts):
-        r = http.get(url, impersonate="chrome", timeout=timeout,
-                     headers={"User-Agent": UA_DEFAULT, "Accept": "text/html,*/*"})
+        ua = None
+        try:
+            st = cfclear.load_cache()
+            ua = st.get("user_agent") if st else None
+        except Exception:
+            ua = None
+        r = http.get(url, impersonate="chrome", timeout=timeout, proxies=_proxy(),
+                     headers={"User-Agent": ua or UA_DEFAULT, "Accept": "text/html,*/*"})
         if r.status_code != 429:
             return r
         try:
