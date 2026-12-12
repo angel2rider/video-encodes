@@ -1,0 +1,66 @@
+name: hub-fetch
+
+# Downloads real film files from pre-signed R2 URLs (the 4KHDHub -> hubcloud
+# chain) on throwaway runners, verifies them with ffprobe, then deletes the
+# payload. No torrents, no logins, no debrid.
+on:
+  workflow_dispatch:
+    inputs:
+      urls:
+        description: "whitespace separated signed R2 URLs"
+        required: true
+      probe_mb:
+        description: "MiB to fetch per file (0 = whole file)"
+        required: false
+        default: "64"
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        idx: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -q curl_cffi
+      - name: fetch
+        run: |
+          python - <<'PY'
+          import os, sys, json
+          urls = os.environ["URLS"].split()
+          i = int(os.environ["IDX"])
+          open("url.txt","w").write(urls[i] if i < len(urls) else "")
+          print("picked url", i, "of", len(urls))
+          PY
+        env:
+          URLS: ${{ github.event.inputs.urls }}
+          IDX: ${{ matrix.idx }}
+      - name: run
+        continue-on-error: true
+        run: |
+          URL=$(cat url.txt)
+          [ -z "$URL" ] && { echo "no url for this slot"; exit 0; }
+          python scripts/fetch_direct.py --url "$URL" --label "runner-${{ matrix.idx }}" \
+            --probe-mb "${{ github.event.inputs.probe_mb }}" --out film.mkv \
+            --out-report "report-${{ matrix.idx }}.json" 2>&1 | tee fetch.log || true
+      - name: delete payload
+        if: always()
+        run: rm -f film.mkv url.txt && df -h / | tail -1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-${{ matrix.idx }}
+          path: |
+            report-*.json
+            fetch.log
+          retention-days: 2
+          if-no-files-found: warn
