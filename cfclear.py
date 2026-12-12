@@ -31,7 +31,12 @@ import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 CACHE = HERE / ".cf_state.json"
-PROFILE = HERE / ".cf_chrome_profile"
+# A profile dir is single-owner: on CI (or when shared between machines) use a
+# throwaway one, otherwise keep the persistent profile for faster solving.
+PROFILE = pathlib.Path(
+    os.environ.get("CF_PROFILE")
+    or (__import__("tempfile").mkdtemp(prefix="cfprof-") if os.environ.get("CI") else HERE / ".cf_chrome_profile")
+)
 PROBE = "https://p.111477.xyz/bulk"
 
 
@@ -131,7 +136,7 @@ def _wait_devtools(port, timeout=30):
             return _http_json(f"http://127.0.0.1:{port}/json/version", 3)
         except Exception:
             time.sleep(0.25)
-    logf = PROFILE.parent / ".cf_chrome.log"
+    logf = PROFILE / ".cf_chrome.log"
     tail = ""
     if logf.exists():
         lines = [l for l in logf.read_text(errors="replace").splitlines() if l.strip()]
@@ -159,7 +164,18 @@ def launch_chrome(port, headed=False):
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-background-networking",
-        "--disable-features=Translate,MediaRouter,OptimizationHints",
+        # an off-screen/occluded window gets its timers throttled, which stops
+        # the Turnstile challenge from ever finishing -- these four flags are
+        # what make the solver work on CI at all
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--disable-ipc-flooding-protection",
+        "--disable-blink-features=AutomationControlled",
+        "--no-service-autorun",
+        "--password-store=basic",
+        "--use-mock-keychain",
+        "--disable-features=Translate,MediaRouter,OptimizationHints,IsolateOrigins,site-per-process",
         "--window-size=1100,860",
     ]
     if not headed:
@@ -180,7 +196,7 @@ def launch_chrome(port, headed=False):
     args.append("about:blank")
     if not CHROME:
         raise SystemExit("Chrome/Chromium not found. Set CHROME_BIN to the executable.")
-    logfile = PROFILE.parent / ".cf_chrome.log"
+    logfile = PROFILE / ".cf_chrome.log"
     lf = open(logfile, "ab")
     return subprocess.Popen(args, stdout=lf, stderr=lf)
 
@@ -287,8 +303,10 @@ def main():
     ap = argparse.ArgumentParser(description="Grab a cf_clearance cookie for p.111477.xyz")
     ap.add_argument("--force", action="store_true", help="ignore cache, solve again")
     ap.add_argument("--headed", action="store_true", help="show the Chrome window")
+    ap.add_argument("--timeout", type=int, default=90, help="seconds to wait for the challenge")
     a = ap.parse_args()
-    st = ensure_clearance(force=a.force, headed=a.headed)
+    st = get_clearance(headed=a.headed, timeout=a.timeout) if a.timeout != 90 else ensure_clearance(force=a.force, headed=a.headed)
+    save_cache(st)
     print(json.dumps({"cookies": [c["name"] for c in st["cookies"]], "user_agent": st["user_agent"]}, indent=2))
 
 

@@ -67,9 +67,32 @@ jobs:
           CH=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
           echo "CHROME_BIN=$CH" >> "$GITHUB_ENV"
           echo "chrome: $CH"
-          xvfb-run -a python3 cfclear.py --force
+          xvfb-run -a -s "-screen 0 1280x1024x24" python3 cfclear.py --force --timeout 240
           echo "--- cookies cached ---"
-          python3 -c 'import json;s=json.load(open(".cf_state.json"));print("cookie names:",[c["name"] for c in s["cookies"]]);print("ua:",s["user_agent"])' 
+          python3 -c 'import json;s=json.load(open(".cf_state.json"));print("cookie names:",[c["name"] for c in s["cookies"]]);print("ua:",s["user_agent"])'
+
+      - name: Smoke probe with the fresh cookie
+        run: |
+          set -o pipefail
+          URL='https://p.111477.xyz/bulk?u=https://a.111477.xyz/movies/Thunderbolts-+%282025%29/Thunderbolts.2025.1080p.BluRay.AV1.DDP.5.1-dAV1nci.mkv'
+          python3 a111477.py probe "$URL" --bytes 1024 | tee probe.txt
+
+      - name: Diagnose challenge state on failure
+        if: failure()
+        run: |
+          echo "runner ip: $(curl -s https://ifconfig.me || true)"
+          python3 - <<'PY' || true
+          import json, cfclear
+          from curl_cffi import requests as http
+          st = cfclear.load_cache()
+          print("cached:", bool(st))
+          r = http.get("https://p.111477.xyz/bulk?u=https://a.111477.xyz/movies/Thunderbolts-+%282025%29/Thunderbolts.2025.1080p.BluRay.AV1.DDP.5.1-dAV1nci.mkv",
+                       headers={"User-Agent": (st or {}).get("user_agent","x"),
+                                "Cookie": cfclear.cookie_header(st) if st else ""},
+                       impersonate="chrome", timeout=45)
+          print("status:", r.status_code, r.headers.get("content-type"))
+          print("body:", r.content[:300])
+          PY
 
       - name: Queue the release
         env:

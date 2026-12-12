@@ -11,6 +11,6 @@ apt-get install -y -qq chromium xvfb ffmpeg ca-certificates >/dev/null
 pip install -q curl_cffi websockets
 echo "--- chromium: $(which chromium) ---"
 export CHROME_BIN=$(which chromium)
-xvfb-run -a python3 cfclear.py --force
+xvfb-run -a -s "-screen 0 1280x1024x24" python3 cfclear.py --force --timeout 180 2>&1 | tail -12 || true
 xvfb-run -a python3 a111477.py probe "https://p.111477.xyz/bulk?u=https://a.111477.xyz/movies/Thunderbolts-+%282025%29/Thunderbolts.2025.1080p.BluRay.AV1.DDP.5.1-dAV1nci.mkv" --bytes 64
 '
