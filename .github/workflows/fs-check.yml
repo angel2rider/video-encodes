@@ -1,0 +1,66 @@
+name: fs-check
+
+# Does FlareSolverr actually clear a CF interstitial from a runner IP? Locally it
+# returns "Challenge solved!" for mkvbase; from the runner the same solve produced a
+# 403 in the sweep. This isolates solver-vs-site instead of guessing.
+on:
+  workflow_dispatch: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Start FlareSolverr
+        run: |
+          docker run -d --name flaresolverr -p 8191:8191 -e LOG_LEVEL=info \
+            ghcr.io/flaresolverr/flaresolverr:latest
+          for i in $(seq 1 45); do
+            curl -sf http://127.0.0.1:8191/health >/dev/null 2>&1 && { echo "up after ${i}s"; exit 0; }
+            sleep 2
+          done
+          echo "not healthy"; docker logs flaresolverr | tail -20; exit 1
+
+      - name: Solve three challenged hosts
+        run: |
+          python3 - <<'PY'
+          import json, urllib.request, time
+          HOSTS = ["https://mkvbase.site/", "https://psarips.is/", "https://movieparadise.org/"]
+          for h in HOSTS:
+              t0 = time.time()
+              body = json.dumps({"cmd": "request.get", "url": h, "maxTimeout": 120000}).encode()
+              req = urllib.request.Request("http://127.0.0.1:8191/v1", data=body,
+                                           headers={"Content-Type": "application/json"})
+              try:
+                  d = json.loads(urllib.request.urlopen(req, timeout=200).read())
+              except Exception as e:
+                  print(f"{h}: solver error {type(e).__name__}: {e}"); continue
+              s = d.get("solution") or {}
+              ck = [c["name"] for c in s.get("cookies") or []]
+              print(f"{h}: msg={d.get('message')!r} status={s.get('status')} "
+                    f"len={len(s.get('response') or '')} cookies={ck} ({time.time()-t0:.0f}s)")
+              open(f"/tmp/{h.split('//')[1].split('/')[0]}.html", "w").write(s.get("response") or "")
+              open(f"/tmp/{h.split('//')[1].split('/')[0]}.txt", "w").write(
+                  "; ".join(f"{c['name']}={c['value']}" for c in s.get("cookies") or []))
+          PY
+
+      - name: Reuse the cookies with a plain client
+        run: |
+          python3 -m pip install --quiet curl_cffi
+          python3 - <<'PY'
+          import pathlib
+          from curl_cffi import requests as http
+          for host in ("mkvbase.site", "psarips.is", "movieparadise.org"):
+              ck = pathlib.Path(f"/tmp/{host}.txt").read_text()
+              try:
+                  r = http.get(f"https://{host}/", impersonate="chrome", timeout=30,
+                               headers={"Cookie": ck,
+                                        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) "
+                                                      "AppleWebKit/537.36 (KHTML, like Gecko) "
+                                                      "Chrome/158.0.0.0 Safari/537.36"})
+                  low = (r.text or "").lower()
+                  print(f"{host}: HTTP {r.status_code} {len(r.content)}B "
+                        f"challenge={'just a moment' in low or 'checking your browser' in low}")
+              except Exception as e:
+                  print(f"{host}: {type(e).__name__}")
+          PY
